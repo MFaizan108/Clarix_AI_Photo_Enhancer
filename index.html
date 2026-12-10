@@ -1,0 +1,507 @@
+<!DOCTYPE html>
+<html lang="en" class="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <title>Clarix — AI Photo Enhancer | 100% On-Device WebGPU Upscaler</title>
+
+  <!-- Primary SEO Meta Tags -->
+  <meta name="title" content="Clarix — AI Photo Enhancer | 100% On-Device WebGPU Upscaler" />
+  <meta name="description" content="Upscale blurry photos to 4x HD, restore portraits Remini-style, and denoise images 100% privately inside your browser using WebGPU & ONNX Runtime Web. Zero uploads, completely free." />
+  <meta name="keywords" content="AI photo enhancer, Real-ESRGAN browser, GFPGAN WebGPU, ONNX Runtime Web, upscale photo online free, private AI upscaler, Remini alternative offline" />
+  <meta name="author" content="Clarix Studio" />
+  <meta name="robots" content="index, follow" />
+
+  <!-- PWA & Mobile Theme -->
+  <meta name="theme-color" content="#0B0F19" />
+  <meta name="color-scheme" content="dark" />
+  <meta name="mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="Clarix AI" />
+
+  <!-- OpenGraph / Social Sharing -->
+  <meta property="og:type" content="website" />
+  <meta property="og:title" content="Clarix — AI Photo Enhancer (100% Private & On-Device)" />
+  <meta property="og:description" content="Turn blurry, low-res photos into crisp 4x HD directly in your browser using WebGPU & WASM AI. No servers, no watermarks, zero uploads." />
+  <meta property="og:image" content="./assets/og-preview.svg" />
+  <meta name="twitter:card" content="summary_large_image" />
+  <meta name="twitter:title" content="Clarix — AI Photo Enhancer" />
+  <meta name="twitter:description" content="100% client-side AI Photo Upscaler, Face Restorer & Color Enhancer powered by ONNX Runtime Web." />
+  <meta name="twitter:image" content="./assets/og-preview.svg" />
+
+  <!-- Icons & PWA Manifest (all relative paths for Cloudflare / Vercel / GitHub Pages) -->
+  <link rel="icon" type="image/svg+xml" href="./assets/favicon.svg" />
+  <link rel="apple-touch-icon" sizes="192x192" href="./assets/icon-192.png" />
+  <link rel="manifest" href="./manifest.json" />
+
+  <!-- Crisp Typography -->
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=Plus+Jakarta+Sans:wght@600;700;800&display=swap" rel="stylesheet" />
+
+  <!-- Stylesheet -->
+  <link rel="stylesheet" href="./style.css" />
+
+  <!-- ONNX Runtime Web (WebGPU + WASM fallback) -->
+  <script defer src="https://cdn.jsdelivr.net/npm/onnxruntime-web@1.31.1/dist/ort.webgpu.min.js"></script>
+</head>
+<body>
+  <!-- Subtle ambient studio glows -->
+  <div class="ambient-bg" aria-hidden="true">
+    <div class="ambient-orb orb-indigo"></div>
+    <div class="ambient-orb orb-cyan"></div>
+  </div>
+
+  <!-- App Header -->
+  <header class="app-header">
+    <div class="header-inner">
+      <a href="./" class="brand" aria-label="Clarix Home">
+        <span class="brand-logo" aria-hidden="true">
+          <svg viewBox="0 0 64 64" fill="none" xmlns="http://www.w3.org/2000/svg">
+            <defs>
+              <linearGradient id="hdrLogoGrad" x1="8" y1="6" x2="58" y2="58" gradientUnits="userSpaceOnUse">
+                <stop offset="0%" stop-color="#818CF8"/>
+                <stop offset="50%" stop-color="#6366F1"/>
+                <stop offset="100%" stop-color="#06B6D4"/>
+              </linearGradient>
+            </defs>
+            <rect width="64" height="64" rx="16" fill="#0F172A"/>
+            <rect x="2" y="2" width="60" height="60" rx="14" stroke="url(#hdrLogoGrad)" stroke-width="2.5" fill="url(#hdrLogoGrad)" fill-opacity="0.14"/>
+            <path d="M43 19.5C39.8 16.7 35.6 15 31 15C21.6 15 14 22.6 14 32C14 41.4 21.6 49 31 49C35.8 49 40.1 47 43.2 43.8" stroke="url(#hdrLogoGrad)" stroke-width="5" stroke-linecap="round"/>
+            <path d="M38 22L40.2 28.8L47 31L40.2 33.2L38 40L35.8 33.2L29 31L35.8 28.8L38 22Z" fill="#E0F2FE"/>
+            <circle cx="48.5" cy="21.5" r="2.2" fill="#22D3EE"/>
+          </svg>
+        </span>
+        <span class="brand-text">
+          <span class="brand-name">Clarix</span>
+          <span class="brand-sub">AI Photo Enhancer</span>
+        </span>
+      </a>
+
+      <div class="header-badges">
+        <div class="privacy-badge" title="Your photos never leave your device. All AI runs locally in your browser.">
+          <svg class="icon-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>
+            <path d="m9 12 2 2 4-4"/>
+          </svg>
+          <span>100% Private <span class="hide-xs">&bull; Runs On-Device</span></span>
+        </div>
+
+        <div id="runtimeBadge" class="runtime-badge" title="Active On-Device AI Accelerator">
+          <span class="status-dot"></span>
+          <span id="runtimeLabel">Detecting AI…</span>
+        </div>
+
+        <button id="installPwaBtn" class="btn-ghost-sm hidden" type="button" title="Install Clarix App">
+          <svg class="icon-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
+            <polyline points="7 10 12 15 17 10"/>
+            <line x1="12" y1="15" x2="12" y2="3"/>
+          </svg>
+          <span>Install</span>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <!-- Main Workspace -->
+  <main class="main-container">
+    <!-- UPLOAD VIEW (Initial State) -->
+    <section id="uploadSection" class="upload-section" aria-label="Upload Photo">
+      <div class="hero-copy">
+        <span class="eyebrow-pill">
+          <svg class="icon-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+            <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/>
+          </svg>
+          WebGPU &amp; ONNX Neural Studio
+        </span>
+        <h1>Restore Blurry Photos to <span class="gradient-text">Crystal-Clear HD</span></h1>
+        <p>Enhance resolution up to 4&times;, recover crisp portrait details, and fix lighting right inside your browser—zero cloud uploads, zero watermarks.</p>
+      </div>
+
+      <div id="dropZone" class="drop-zone" role="button" tabindex="0" aria-label="Drop a photo here or tap to upload">
+        <input id="fileInput" type="file" accept="image/jpeg,image/png,image/webp" hidden />
+        <div class="drop-zone-glow" aria-hidden="true"></div>
+        <div class="drop-icon-wrap">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <rect x="3" y="3" width="18" height="18" rx="4" ry="4"/>
+            <circle cx="8.5" cy="8.5" r="1.5"/>
+            <polyline points="21 15 16 10 5 21"/>
+          </svg>
+        </div>
+        <h2>Drop a photo here or <span class="link-accent">tap to browse</span></h2>
+        <p class="drop-hint">Supports JPG, PNG, WebP &bull; Auto-safe mobile memory guard</p>
+        <div class="drop-cta-row">
+          <span class="btn-primary btn-upload-fake">
+            <svg class="icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
+              <polyline points="17 8 12 3 7 8"/>
+              <line x1="12" y1="3" x2="12" y2="15"/>
+            </svg>
+            Choose Photo
+          </span>
+        </div>
+      </div>
+
+      <!-- Built-in 1-Click Sample Photos -->
+      <div class="samples-block">
+        <div class="samples-header">
+          <span class="samples-title">No photo handy? Try a built-in low-res sample:</span>
+        </div>
+        <div class="samples-grid">
+          <button type="button" class="sample-card" data-sample="portrait">
+            <div class="sample-thumb-wrap">
+              <img id="sampleThumbPortrait" alt="Blurry low-res portrait test image" />
+              <span class="sample-badge">Blurry 240px</span>
+            </div>
+            <div class="sample-meta">
+              <strong>Vintage Portrait</strong>
+              <span>Soft focus &bull; Ideal for Face / 4&times;</span>
+            </div>
+            <span class="sample-arrow" aria-hidden="true">&rarr;</span>
+          </button>
+
+          <button type="button" class="sample-card" data-sample="city">
+            <div class="sample-thumb-wrap">
+              <img id="sampleThumbCity" alt="Low-res city skyline test image" />
+              <span class="sample-badge">Low-Res 280px</span>
+            </div>
+            <div class="sample-meta">
+              <strong>Neon Harbor Skyline</strong>
+              <span>Fine details &bull; Ideal for HD 4&times;</span>
+            </div>
+            <span class="sample-arrow" aria-hidden="true">&rarr;</span>
+          </button>
+        </div>
+      </div>
+
+      <!-- Feature Highlights -->
+      <div class="feature-pills">
+        <div class="feature-item">
+          <span class="feature-dot dot-indigo"></span>
+          <span><strong>Real-ESRGAN</strong> Tiled 2&times;/4&times; Upscale</span>
+        </div>
+        <div class="feature-item">
+          <span class="feature-dot dot-cyan"></span>
+          <span><strong>GFPGAN v1.4</strong> Lazy Face Restoration</span>
+        </div>
+        <div class="feature-item">
+          <span class="feature-dot dot-emerald"></span>
+          <span><strong>WebGL Instant</strong> Color &amp; Denoise (&lt;1s)</span>
+        </div>
+      </div>
+    </section>
+
+    <!-- STUDIO WORKSPACE (Active Photo State) -->
+    <section id="studioSection" class="studio-section hidden" aria-label="AI Photo Enhancer Studio">
+      <!-- Left / Top: Interactive Preview & Comparison Canvas -->
+      <div class="stage-column">
+        <!-- Stage Top Bar -->
+        <div class="stage-toolbar">
+          <div class="file-meta-group">
+            <button id="changePhotoBtn" class="btn-icon-text" type="button" title="Upload a different photo">
+              <svg class="icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <polyline points="15 18 9 12 15 6"/>
+              </svg>
+              <span>New Photo</span>
+            </button>
+            <div class="file-info">
+              <span id="fileNameLabel" class="file-name">photo.jpg</span>
+              <span id="resolutionLabel" class="file-res">0 &times; 0</span>
+            </div>
+          </div>
+
+          <div class="zoom-toolbar" aria-label="Zoom controls">
+            <button id="zoomOutBtn" class="btn-tool" type="button" title="Zoom Out (-)" aria-label="Zoom out">&minus;</button>
+            <span id="zoomPercentLabel" class="zoom-readout">100%</span>
+            <button id="zoomInBtn" class="btn-tool" type="button" title="Zoom In (+)" aria-label="Zoom in">+</button>
+            <button id="zoom2xBtn" class="btn-tool btn-tool-text" type="button" title="Zoom 2x">2&times;</button>
+            <button id="zoomResetBtn" class="btn-tool btn-tool-text" type="button" title="Reset View">Fit</button>
+          </div>
+        </div>
+
+        <!-- Memory Guard Notice Banner (only visible if input was safely downscaled) -->
+        <div id="safetyNotice" class="safety-notice hidden" role="status">
+          <svg class="icon-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+            <circle cx="12" cy="12" r="10"/>
+            <line x1="12" y1="16" x2="12" y2="12"/>
+            <line x1="12" y1="8" x2="12.01" y2="8"/>
+          </svg>
+          <span id="safetyNoticeText"></span>
+        </div>
+
+        <!-- Comparison Viewport -->
+        <div id="compareViewport" class="compare-viewport" aria-label="Before and After comparison">
+          <div id="compareTransform" class="compare-transform">
+            <!-- Enhanced (After) Canvas -->
+            <canvas id="afterCanvas" class="stage-canvas"></canvas>
+
+            <!-- Original (Before) Clipped Layer -->
+            <div id="beforeClip" class="before-clip">
+              <canvas id="beforeCanvas" class="stage-canvas"></canvas>
+            </div>
+          </div>
+
+          <!-- Split Labels -->
+          <div id="labelBefore" class="split-label split-label-left">
+            <span>Before</span>
+            <small id="beforeDimBadge"></small>
+          </div>
+          <div id="labelAfter" class="split-label split-label-right">
+            <span id="afterLabelText">After HD</span>
+            <small id="afterDimBadge"></small>
+          </div>
+
+          <!-- Draggable Split Divider & Handle -->
+          <div
+            id="sliderDivider"
+            class="slider-divider"
+            role="slider"
+            tabindex="0"
+            aria-label="Before and After split slider"
+            aria-valuemin="0"
+            aria-valuemax="100"
+            aria-valuenow="50"
+          >
+            <div class="slider-line"></div>
+            <div id="sliderHandle" class="slider-handle" aria-hidden="true">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
+                <polyline points="9 18 3 12 9 6"/>
+                <polyline points="15 6 21 12 15 18"/>
+              </svg>
+            </div>
+          </div>
+
+          <!-- Pan hint when zoomed -->
+          <div id="panHint" class="pan-hint hidden">Drag image to pan &bull; Drag handle to compare</div>
+
+          <!-- Processing Progress Overlay -->
+          <div id="progressOverlay" class="progress-overlay hidden" role="status" aria-live="polite">
+            <div class="scan-beam" aria-hidden="true"></div>
+            <div class="progress-card">
+              <div class="progress-spinner" aria-hidden="true">
+                <svg viewBox="0 0 48 48">
+                  <circle class="spin-track" cx="24" cy="24" r="20" fill="none" stroke-width="4" />
+                  <circle class="spin-arc" cx="24" cy="24" r="20" fill="none" stroke-width="4" stroke-linecap="round" />
+                </svg>
+              </div>
+              <h3 id="progressTitle">Enhancing Photo…</h3>
+              <p id="progressSubtitle" class="progress-sub">Preparing on-device AI session</p>
+              <div class="progress-bar-track">
+                <div id="progressBarFill" class="progress-bar-fill" style="width: 0%"></div>
+              </div>
+              <div class="progress-meta-row">
+                <span id="progressPercent">0%</span>
+                <span id="progressExtra">Initializing…</span>
+              </div>
+              <button id="cancelProcessBtn" class="btn-cancel" type="button">Cancel</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Stage Footer Strip -->
+        <div class="stage-footer">
+          <button id="holdOriginalBtn" class="btn-ghost-sm" type="button" disabled>
+            <svg class="icon-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/>
+              <circle cx="12" cy="12" r="3"/>
+            </svg>
+            <span>Hold for Original</span>
+          </button>
+
+          <div id="timingBadge" class="timing-badge hidden">
+            <svg class="icon-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+              <circle cx="12" cy="12" r="10"/>
+              <polyline points="12 6 12 12 16 14"/>
+            </svg>
+            <span id="timingText">Enhanced in 0.4s</span>
+          </div>
+        </div>
+      </div>
+
+      <!-- Right / Bottom: Controls & Export Panel -->
+      <aside class="controls-column">
+        <!-- Enhancement Mode Selector -->
+        <div class="control-card">
+          <div class="card-heading">
+            <h3>Enhancement Mode</h3>
+            <span class="card-tag">On-Device AI</span>
+          </div>
+
+          <div class="mode-tabs" role="tablist" aria-label="Enhancement mode">
+            <button type="button" class="mode-tab active" role="tab" aria-selected="true" data-mode="upscale">
+              <span class="mode-icon mode-icon-indigo">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <polyline points="15 3 21 3 21 9"/>
+                  <polyline points="9 21 3 21 3 15"/>
+                  <line x1="21" y1="3" x2="14" y2="10"/>
+                  <line x1="3" y1="21" x2="10" y2="14"/>
+                </svg>
+              </span>
+              <span class="mode-info">
+                <strong>HD Upscale</strong>
+                <small>2&times; / 4&times; Real-ESRGAN (~4.6 MB)</small>
+              </span>
+            </button>
+
+            <button type="button" class="mode-tab" role="tab" aria-selected="false" data-mode="face">
+              <span class="mode-icon mode-icon-cyan">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M12 2a5 5 0 0 1 5 5v2a5 5 0 0 1-10 0V7a5 5 0 0 1 5-5z"/>
+                  <path d="M20 21a8 8 0 0 0-16 0"/>
+                </svg>
+              </span>
+              <span class="mode-info">
+                <strong>Face Enhance</strong>
+                <small>Remini-Style GFPGAN (Lazy Load)</small>
+              </span>
+            </button>
+
+            <button type="button" class="mode-tab" role="tab" aria-selected="false" data-mode="color">
+              <span class="mode-icon mode-icon-emerald">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <circle cx="12" cy="12" r="5"/>
+                  <line x1="12" y1="1" x2="12" y2="3"/>
+                  <line x1="12" y1="21" x2="12" y2="23"/>
+                  <line x1="4.22" y1="4.22" x2="5.64" y2="5.64"/>
+                  <line x1="18.36" y1="18.36" x2="19.78" y2="19.78"/>
+                  <line x1="1" y1="12" x2="3" y2="12"/>
+                  <line x1="21" y1="12" x2="23" y2="12"/>
+                </svg>
+              </span>
+              <span class="mode-info">
+                <strong>Color &amp; Denoise</strong>
+                <small>Instant WebGL (&lt;1s, Offline)</small>
+              </span>
+            </button>
+          </div>
+
+          <!-- Sub-panel: Upscale Options -->
+          <div id="upscaleOptions" class="mode-subpanel">
+            <div class="subpanel-row">
+              <span class="subpanel-label">Output Resolution</span>
+              <div class="segmented-control" role="group" aria-label="Upscale factor">
+                <button type="button" class="seg-btn" data-scale="2">2&times; HD</button>
+                <button type="button" class="seg-btn active" data-scale="4">4&times; Ultra</button>
+              </div>
+            </div>
+            <p class="subpanel-desc">Tiled neural inference (256px tiles, 16px overlap) unblurs textures &amp; edges safely without crashing mobile memory.</p>
+          </div>
+
+          <!-- Sub-panel: Face Enhance Options -->
+          <div id="faceOptions" class="mode-subpanel hidden">
+            <div class="subpanel-row">
+              <label class="toggle-row" for="faceBgUpscaleToggle">
+                <span class="subpanel-label">Also 2&times; Upscale Background</span>
+                <input id="faceBgUpscaleToggle" type="checkbox" class="toggle-input" checked />
+                <span class="toggle-track"></span>
+              </label>
+            </div>
+            <div class="info-callout">
+              <svg class="icon-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
+                <polyline points="7 10 12 15 17 10"/>
+                <line x1="12" y1="15" x2="12" y2="3"/>
+              </svg>
+              <span><strong>GFPGAN v1.4 (FP16, ~162 MB)</strong> downloads lazily on first use and caches locally in your browser for instant offline reuse.</span>
+            </div>
+          </div>
+
+          <!-- Sub-panel: Instant Color & Denoise Options -->
+          <div id="colorOptions" class="mode-subpanel hidden">
+            <div class="preset-chips" role="group" aria-label="Color and denoise presets">
+              <button type="button" class="preset-chip active" data-preset="studio">Auto Studio</button>
+              <button type="button" class="preset-chip" data-preset="vivid">Vivid Pop</button>
+              <button type="button" class="preset-chip" data-preset="denoise">Night Denoise</button>
+              <button type="button" class="preset-chip" data-preset="crisp">Crisp Detail</button>
+            </div>
+            <p class="subpanel-desc">GPU-accelerated WebGL bilateral denoise, auto white balance, shadow recovery &amp; micro-contrast sharpening in under 1 second.</p>
+          </div>
+
+          <!-- Sharpness / Enhancement Strength Slider -->
+          <div class="slider-control">
+            <div class="slider-header">
+              <label for="strengthSlider">Enhancement Strength</label>
+              <span id="strengthValue" class="slider-value">100%</span>
+            </div>
+            <input id="strengthSlider" type="range" min="0" max="100" value="100" step="1" class="range-input" />
+            <div class="slider-scale">
+              <span>Original (0%)</span>
+              <span>Balanced</span>
+              <span>Max HD (100%)</span>
+            </div>
+          </div>
+
+          <!-- Primary Enhance CTA -->
+          <button id="enhanceBtn" class="btn-primary btn-enhance" type="button">
+            <svg class="icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="m12 3-1.912 5.813a2 2 0 0 1-1.275 1.275L3 12l5.813 1.912a2 2 0 0 1 1.275 1.275L12 21l1.912-5.813a2 2 0 0 1 1.275-1.275L21 12l-5.813-1.912a2 2 0 0 1-1.275-1.275L12 3Z"/>
+            </svg>
+            <span id="enhanceBtnText">Enhance 4&times; HD</span>
+          </button>
+        </div>
+
+        <!-- Export & Share Card -->
+        <div id="exportCard" class="control-card export-card">
+          <div class="card-heading">
+            <h3>Export &amp; Share</h3>
+            <span id="exportDimTag" class="card-tag muted">Ready after enhance</span>
+          </div>
+
+          <div class="subpanel-row">
+            <span class="subpanel-label">File Format</span>
+            <div class="segmented-control" role="group" aria-label="Export format">
+              <button type="button" class="seg-btn active" data-format="png">PNG Lossless</button>
+              <button type="button" class="seg-btn" data-format="jpeg">JPG 95%</button>
+            </div>
+          </div>
+
+          <div class="export-actions">
+            <button id="downloadBtn" class="btn-download" type="button" disabled>
+              <svg class="icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
+                <polyline points="7 10 12 15 17 10"/>
+                <line x1="12" y1="15" x2="12" y2="3"/>
+              </svg>
+              <span>Download HD Image</span>
+            </button>
+
+            <button id="shareBtn" class="btn-secondary" type="button" disabled title="Share enhanced photo">
+              <svg class="icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <circle cx="18" cy="5" r="3"/>
+                <circle cx="6" cy="12" r="3"/>
+                <circle cx="18" cy="19" r="3"/>
+                <line x1="8.59" y1="13.51" x2="15.42" y2="17.49"/>
+                <line x1="15.41" y1="6.51" x2="8.59" y2="10.49"/>
+              </svg>
+              <span id="shareBtnText">Share</span>
+            </button>
+          </div>
+        </div>
+
+        <!-- On-Device Model Cache Status -->
+        <div class="cache-footer">
+          <div class="cache-info">
+            <span class="cache-dot" id="cacheDot"></span>
+            <span id="cacheStatusText">Checking local AI model cache…</span>
+          </div>
+          <button id="clearCacheBtn" class="btn-link-muted hidden" type="button">Clear Cache</button>
+        </div>
+      </aside>
+    </section>
+  </main>
+
+  <footer class="app-footer">
+    <p>
+      <strong>Clarix</strong> runs 100% locally in your browser with ONNX Runtime Web (WebGPU / WASM). No images are ever uploaded to any server.
+    </p>
+  </footer>
+
+  <!-- Toast Container -->
+  <div id="toastContainer" class="toast-container" aria-live="polite" aria-atomic="true"></div>
+
+  <!-- Application Modules -->
+  <script type="module" src="./app.js"></script>
+</body>
+</html>

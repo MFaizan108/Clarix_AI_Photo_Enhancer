@@ -1,0 +1,12 @@
+# Exclude large local ONNX weights (>25MB / >100MB GitHub limit) so pushes never fail
+# Clarix automatically loads these lazily from verified Hugging Face CDN mirrors
+models/*.onnx
+!models/realesr-general-x4v3.onnx
+*gfpgan*.onnx
+*GFPGAN*.onnx
+*codeformer*.onnx
+
+# OS / Editor junk
+.DS_Store
+Thumbs.db
+.vscode/

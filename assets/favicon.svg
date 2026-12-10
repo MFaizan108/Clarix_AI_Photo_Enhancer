@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
+  <defs>
+    <linearGradient id="clarixGrad" x1="8" y1="6" x2="58" y2="58" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#818CF8"/>
+      <stop offset="50%" stop-color="#6366F1"/>
+      <stop offset="100%" stop-color="#06B6D4"/>
+    </linearGradient>
+    <linearGradient id="sparkGrad" x1="20" y1="16" x2="46" y2="48" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="100%" stop-color="#A5F3FC"/>
+    </linearGradient>
+  </defs>
+  <rect width="64" height="64" rx="16" fill="#0B0F19"/>
+  <rect x="2" y="2" width="60" height="60" rx="14" stroke="url(#clarixGrad)" stroke-width="2.5" fill="url(#clarixGrad)" fill-opacity="0.14"/>
+  <!-- Stylized lens aperture + C arc -->
+  <path d="M43 19.5C39.8 16.7 35.6 15 31 15C21.6 15 14 22.6 14 32C14 41.4 21.6 49 31 49C35.8 49 40.1 47 43.2 43.8" stroke="url(#clarixGrad)" stroke-width="5" stroke-linecap="round"/>
+  <!-- AI clarity sparkle -->
+  <path d="M38 22L40.2 28.8L47 31L40.2 33.2L38 40L35.8 33.2L29 31L35.8 28.8L38 22Z" fill="url(#sparkGrad)"/>
+  <circle cx="48.5" cy="21.5" r="2.2" fill="#22D3EE"/>
+</svg>

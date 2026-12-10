@@ -1,0 +1,36 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 630" fill="none">
+  <defs>
+    <radialGradient id="bgGlow1" cx="0" cy="0" r="1" gradientUnits="userSpaceOnUse" gradientTransform="translate(260 150) rotate(35) scale(520 360)">
+      <stop stop-color="#6366F1" stop-opacity="0.32"/>
+      <stop offset="1" stop-color="#0B0F19" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="bgGlow2" cx="0" cy="0" r="1" gradientUnits="userSpaceOnUse" gradientTransform="translate(950 500) rotate(180) scale(480 340)">
+      <stop stop-color="#06B6D4" stop-opacity="0.28"/>
+      <stop offset="1" stop-color="#0B0F19" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="accent" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#818CF8"/>
+      <stop offset="100%" stop-color="#06B6D4"/>
+    </linearGradient>
+  </defs>
+  <rect width="1200" height="630" fill="#0B0F19"/>
+  <rect width="1200" height="630" fill="url(#bgGlow1)"/>
+  <rect width="1200" height="630" fill="url(#bgGlow2)"/>
+  <rect x="64" y="64" width="1072" height="502" rx="32" fill="#111827" fill-opacity="0.88" stroke="#1F2937" stroke-width="2"/>
+  <g transform="translate(120, 140)">
+    <rect width="92" height="92" rx="24" fill="#0B0F19" stroke="url(#accent)" stroke-width="3"/>
+    <path d="M62 28C57.5 24 51.4 21.5 44.8 21.5C31.2 21.5 20.2 32.5 20.2 46C20.2 59.5 31.2 70.5 44.8 70.5C51.6 70.5 57.8 67.7 62.2 63" stroke="url(#accent)" stroke-width="7" stroke-linecap="round"/>
+    <path d="M55 31.5L58.2 41.3L68 44.5L58.2 47.7L55 57.5L51.8 47.7L42 44.5L51.8 41.3L55 31.5Z" fill="#E0F2FE"/>
+    <circle cx="70" cy="31" r="3.2" fill="#22D3EE"/>
+  </g>
+  <text x="120" y="315" fill="#F9FAFB" font-family="system-ui, -apple-system, sans-serif" font-size="78" font-weight="800" letter-spacing="-2">Clarix</text>
+  <text x="120" y="378" fill="#9CA3AF" font-family="system-ui, -apple-system, sans-serif" font-size="34" font-weight="500">AI Photo Enhancer • 100% On-Device WebGPU &amp; WASM</text>
+  <g transform="translate(120, 425)">
+    <rect width="248" height="48" rx="24" fill="#1E293B" stroke="#334155"/>
+    <text x="24" y="31" fill="#A5F3FC" font-family="system-ui, sans-serif" font-size="20" font-weight="600">4x HD Real-ESRGAN</text>
+    <rect x="268" width="232" height="48" rx="24" fill="#1E293B" stroke="#334155"/>
+    <text x="292" y="31" fill="#C7D2FE" font-family="system-ui, sans-serif" font-size="20" font-weight="600">GFPGAN Face Restore</text>
+    <rect x="520" width="236" height="48" rx="24" fill="#1E293B" stroke="#334155"/>
+    <text x="544" y="31" fill="#86EFAC" font-family="system-ui, sans-serif" font-size="20" font-weight="600">Zero Server Uploads</text>
+  </g>
+</svg>
