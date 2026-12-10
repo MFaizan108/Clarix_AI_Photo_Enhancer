@@ -69,7 +69,7 @@ const dom = {
   faceOptions: document.getElementById('faceOptions'),
   colorOptions: document.getElementById('colorOptions'),
   scaleButtons: Array.from(document.querySelectorAll('[data-scale]')),
-  faceBgUpscaleToggle: document.getElementById('faceBgUpscaleToggle'),
+  faceUpscaleBg: document.getElementById('faceUpscaleBg'),
   presetChips: Array.from(document.querySelectorAll('[data-preset]')),
 
   strengthSlider: document.getElementById('strengthSlider'),
@@ -103,9 +103,9 @@ const state = {
   abortController: null,
 
   mode: 'upscale',           // 'upscale' | 'face' | 'color'
-  scale: 4,                  // 2 | 4
+  scale: 2,                  // 2 | 4 (2x HD default for fast WASM speed)
   colorPreset: 'studio',     // 'studio' | 'vivid' | 'denoise' | 'crisp'
-  strength: 100,             // 0..100
+  strength: 100,             // 0..100 (75% default when Face Enhance is active)
   exportFormat: 'png',       // 'png' | 'jpeg'
 
   splitPercent: 50,          // 0..100
@@ -336,6 +336,13 @@ function loadCanvasIntoStudio(sourceCanvas, fileName) {
 // ============================================================================
 // Enhancement Modes & Execution
 // ============================================================================
+function setStrength(val) {
+  state.strength = clamp(Math.round(val), 0, 100);
+  dom.strengthSlider.value = String(state.strength);
+  dom.strengthValue.textContent = `${state.strength}%`;
+  renderBlendedOutput();
+}
+
 function selectMode(mode) {
   state.mode = mode;
   dom.modeTabs.forEach((tab) => {
@@ -347,6 +354,9 @@ function selectMode(mode) {
   dom.upscaleOptions.classList.toggle('hidden', mode !== 'upscale');
   dom.faceOptions.classList.toggle('hidden', mode !== 'face');
   dom.colorOptions.classList.toggle('hidden', mode !== 'color');
+
+  // Default Face Enhance strength to 75% for natural pores/beard texture without waxy look
+  setStrength(mode === 'face' ? 75 : 100);
   updateEnhanceButtonLabel();
 }
 
@@ -421,7 +431,7 @@ async function runEnhancement() {
       updateRuntimePill(res.provider);
     } else if (state.mode === 'face') {
       const res = await engine.runFaceEnhance(state.originalCanvas, {
-        upscaleBackground: dom.faceBgUpscaleToggle.checked,
+        upscaleBackground: Boolean(dom.faceUpscaleBg?.checked),
         signal,
         onProgress: updateProgressUI
       });

@@ -335,7 +335,9 @@ function disposeCanvas(canvas) {
 }
 
 /**
- * Convert ImageData (RGBA uint8) into NCHW Float32Array [1, 3, H, W]
+ * Convert ImageData (RGBA uint8) into NCHW Float32Array [1, 3, H, W] in strict RGB channel order.
+ * - '0_1'  : Real-ESRGAN range [0.0, 1.0]
+ * - '-1_1' : GFPGAN v1.4 range [-1.0, 1.0] via (pixel / 127.5) - 1.0
  */
 function imageDataToNCHW(imageData, normalizeMode = '0_1') {
   const { data, width, height } = imageData;
@@ -343,20 +345,118 @@ function imageDataToNCHW(imageData, normalizeMode = '0_1') {
   const floatData = new Float32Array(3 * planeSize);
 
   if (normalizeMode === '-1_1') {
+    const inv127_5 = 1.0 / 127.5;
     for (let i = 0, p = 0; i < planeSize; i++, p += 4) {
-      floatData[i] = data[p] / 127.5 - 1.0;
-      floatData[planeSize + i] = data[p + 1] / 127.5 - 1.0;
-      floatData[2 * planeSize + i] = data[p + 2] / 127.5 - 1.0;
+      // Strict RGB channel order normalized to [-1, 1]
+      floatData[i] = data[p] * inv127_5 - 1.0;                 // R
+      floatData[planeSize + i] = data[p + 1] * inv127_5 - 1.0; // G
+      floatData[2 * planeSize + i] = data[p + 2] * inv127_5 - 1.0; // B
     }
   } else {
     const inv255 = 1.0 / 255.0;
     for (let i = 0, p = 0; i < planeSize; i++, p += 4) {
-      floatData[i] = data[p] * inv255;
-      floatData[planeSize + i] = data[p + 1] * inv255;
-      floatData[2 * planeSize + i] = data[p + 2] * inv255;
+      floatData[i] = data[p] * inv255;                 // R
+      floatData[planeSize + i] = data[p + 1] * inv255; // G
+      floatData[2 * planeSize + i] = data[p + 2] * inv255; // B
     }
   }
   return floatData;
+}
+
+/**
+ * Fast separable 2D box blur on RGBA ImageData (used for high-frequency detail extraction).
+ */
+function boxBlurRGBA(srcData, width, height, radius = 2) {
+  const tmp = new Float32Array(width * height * 3);
+  const out = new Float32Array(width * height * 3);
+  const diam = radius * 2 + 1;
+  const invDiam = 1.0 / diam;
+
+  // Horizontal pass
+  for (let y = 0; y < height; y++) {
+    const rowOff = y * width;
+    for (let x = 0; x < width; x++) {
+      let r = 0, g = 0, b = 0;
+      for (let k = -radius; k <= radius; k++) {
+        const sx = Math.max(0, Math.min(width - 1, x + k));
+        const sp = (rowOff + sx) * 4;
+        r += srcData[sp];
+        g += srcData[sp + 1];
+        b += srcData[sp + 2];
+      }
+      const dp = (rowOff + x) * 3;
+      tmp[dp] = r * invDiam;
+      tmp[dp + 1] = g * invDiam;
+      tmp[dp + 2] = b * invDiam;
+    }
+  }
+
+  // Vertical pass
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      let r = 0, g = 0, b = 0;
+      for (let k = -radius; k <= radius; k++) {
+        const sy = Math.max(0, Math.min(height - 1, y + k));
+        const sp = (sy * width + x) * 3;
+        r += tmp[sp];
+        g += tmp[sp + 1];
+        b += tmp[sp + 2];
+      }
+      const dp = (y * width + x) * 3;
+      out[dp] = r * invDiam;
+      out[dp + 1] = g * invDiam;
+      out[dp + 2] = b * invDiam;
+    }
+  }
+  return out;
+}
+
+/**
+ * Extract an exact square crop centered on `box`, edge-padding cleanly if the box
+ * extends slightly past canvas borders (keeps face centered inside GFPGAN's 512x512 frame).
+ */
+function drawCenteredSquareCrop(srcCanvas, box, targetCtx, targetSize = 512) {
+  const w = srcCanvas.width;
+  const h = srcCanvas.height;
+  const size = Math.max(32, Math.round(box.size));
+  const sx = Math.round(box.x);
+  const sy = Math.round(box.y);
+
+  // Fast path: box lies fully inside canvas
+  if (sx >= 0 && sy >= 0 && sx + size <= w && sy + size <= h) {
+    targetCtx.clearRect(0, 0, targetSize, targetSize);
+    targetCtx.imageSmoothingEnabled = true;
+    targetCtx.imageSmoothingQuality = 'high';
+    targetCtx.drawImage(srcCanvas, sx, sy, size, size, 0, 0, targetSize, targetSize);
+    return;
+  }
+
+  // Edge-padded path: preserve exact face centering when head is near frame edge
+  const padCanvas = document.createElement('canvas');
+  padCanvas.width = size;
+  padCanvas.height = size;
+  const pctx = padCanvas.getContext('2d');
+
+  const intersectX = Math.max(0, sx);
+  const intersectY = Math.max(0, sy);
+  const intersectR = Math.min(w, sx + size);
+  const intersectB = Math.min(h, sy + size);
+  const copyW = Math.max(0, intersectR - intersectX);
+  const copyH = Math.max(0, intersectB - intersectY);
+  const dstX = intersectX - sx;
+  const dstY = intersectY - sy;
+
+  if (copyW > 0 && copyH > 0) {
+    // Fill padded backdrop with stretched edge region first, then crisp valid area
+    pctx.drawImage(srcCanvas, intersectX, intersectY, copyW, copyH, 0, 0, size, size);
+    pctx.drawImage(srcCanvas, intersectX, intersectY, copyW, copyH, dstX, dstY, copyW, copyH);
+  }
+
+  targetCtx.clearRect(0, 0, targetSize, targetSize);
+  targetCtx.imageSmoothingEnabled = true;
+  targetCtx.imageSmoothingQuality = 'high';
+  targetCtx.drawImage(padCanvas, 0, 0, size, size, 0, 0, targetSize, targetSize);
+  disposeCanvas(padCanvas);
 }
 
 /**
@@ -382,15 +482,17 @@ function extractClampedTile(srcData, srcW, srcH, tileX, tileY, tileW, tileH) {
 }
 
 /**
- * Estimate primary face bounding box for GFPGAN restoration:
+ * Estimate tight square head bounding box for GFPGAN v1.4 restoration (~25% forehead/chin margin):
  * 1) Uses native browser FaceDetector API when available
- * 2) Falls back to intelligent skin-chroma / center-portrait box estimation
+ * 2) Falls back to a multi-scale sliding-window skin + facial-contrast head detector
+ *    so GFPGAN always gets a tight head crop rather than torso/background.
  */
 async function detectPortraitFaceBoxes(canvas) {
   const w = canvas.width;
   const h = canvas.height;
+  const minDim = Math.min(w, h);
 
-  // Attempt native FaceDetector API (Chromium / Android Chrome experimental)
+  // 1. Native FaceDetector API (tight square head crop with ~25% forehead/chin margin)
   if (typeof window.FaceDetector === 'function') {
     try {
       const detector = new window.FaceDetector({ fastMode: true, maxDetectedFaces: 3 });
@@ -398,13 +500,14 @@ async function detectPortraitFaceBoxes(canvas) {
       if (faces && faces.length > 0) {
         return faces.map((f) => {
           const b = f.boundingBox;
-          const size = Math.max(b.width, b.height) * 1.55;
+          // ~25% margin around forehead & chin (1.28x tight face box)
+          const size = Math.round(Math.max(b.width, b.height) * 1.28);
           const cx = b.x + b.width * 0.5;
           const cy = b.y + b.height * 0.46;
           return {
             x: Math.round(cx - size * 0.5),
             y: Math.round(cy - size * 0.5),
-            size: Math.round(size),
+            size,
             detectedByApi: true
           };
         });
@@ -414,11 +517,11 @@ async function detectPortraitFaceBoxes(canvas) {
     }
   }
 
-  // Fallback: YCbCr skin-tone cluster centroid inside central portrait region
+  // 2. Multi-scale sliding-window head detector on a fast 128px thumbnail
   const sampleSize = 128;
   const scale = sampleSize / Math.max(w, h);
-  const sw = Math.max(16, Math.round(w * scale));
-  const sh = Math.max(16, Math.round(h * scale));
+  const sw = Math.max(24, Math.round(w * scale));
+  const sh = Math.max(24, Math.round(h * scale));
   const tmp = document.createElement('canvas');
   tmp.width = sw;
   tmp.height = sh;
@@ -427,56 +530,143 @@ async function detectPortraitFaceBoxes(canvas) {
   const pixels = tctx.getImageData(0, 0, sw, sh).data;
   disposeCanvas(tmp);
 
-  let sumX = 0;
-  let sumY = 0;
-  let count = 0;
-  let minX = sw;
-  let maxX = 0;
-  let minY = sh;
-  let maxY = 0;
+  // Build integral images for skin mask & dark-feature contrast (eyes/brows/mouth)
+  const stride = sw + 1;
+  const skinInt = new Float32Array((sw + 1) * (sh + 1));
+  const edgeInt = new Float32Array((sw + 1) * (sh + 1));
 
-  for (let y = Math.floor(sh * 0.06); y < Math.floor(sh * 0.85); y++) {
-    for (let x = Math.floor(sw * 0.12); x < Math.floor(sw * 0.88); x++) {
+  for (let y = 0; y < sh; y++) {
+    let rowSkin = 0;
+    let rowEdge = 0;
+    for (let x = 0; x < sw; x++) {
       const idx = (y * sw + x) * 4;
       const r = pixels[idx];
       const g = pixels[idx + 1];
       const b = pixels[idx + 2];
-      // Standard YCbCr skin gamut
+
+      const lum = 0.299 * r + 0.587 * g + 0.114 * b;
       const cb = 128 - 0.168736 * r - 0.331264 * g + 0.5 * b;
       const cr = 128 + 0.5 * r - 0.418688 * g - 0.081312 * b;
-      if (cb >= 77 && cb <= 127 && cr >= 133 && cr <= 173 && r > 60) {
-        sumX += x;
-        sumY += y;
-        count++;
-        if (x < minX) minX = x;
-        if (x > maxX) maxX = x;
-        if (y < minY) minY = y;
-        if (y > maxY) maxY = y;
+
+      // Inclusive multi-tone skin gamut (covers light, olive, brown & dark skin tones)
+      const isSkin =
+        cb >= 75 && cb <= 128 &&
+        cr >= 132 && cr <= 176 &&
+        r > 42 && g > 24 && b > 16 &&
+        r >= g * 0.92 && (r - b) > 10 &&
+        lum > 35 && lum < 245
+          ? 1.0
+          : 0.0;
+
+      // Horizontal + vertical local luminance contrast (picks up eyes, brows, beard & nose)
+      let grad = 0;
+      if (x > 0 && y > 0) {
+        const idxL = (y * sw + (x - 1)) * 4;
+        const idxT = ((y - 1) * sw + x) * 4;
+        const lumL = 0.299 * pixels[idxL] + 0.587 * pixels[idxL + 1] + 0.114 * pixels[idxL + 2];
+        const lumT = 0.299 * pixels[idxT] + 0.587 * pixels[idxT + 1] + 0.114 * pixels[idxT + 2];
+        grad = Math.min(1.0, (Math.abs(lum - lumL) + Math.abs(lum - lumT)) / 65.0);
+      }
+
+      rowSkin += isSkin;
+      rowEdge += grad;
+      const pos = (y + 1) * stride + (x + 1);
+      skinInt[pos] = skinInt[y * stride + (x + 1)] + rowSkin;
+      edgeInt[pos] = edgeInt[y * stride + (x + 1)] + rowEdge;
+    }
+  }
+
+  const rectMean = (intImg, x0, y0, x1, y1) => {
+    const cx0 = Math.max(0, Math.min(sw, Math.round(x0)));
+    const cy0 = Math.max(0, Math.min(sh, Math.round(y0)));
+    const cx1 = Math.max(cx0 + 1, Math.min(sw, Math.round(x1)));
+    const cy1 = Math.max(cy0 + 1, Math.min(sh, Math.round(y1)));
+    const area = (cx1 - cx0) * (cy1 - cy0);
+    const sum =
+      intImg[cy1 * stride + cx1] -
+      intImg[cy0 * stride + cx1] -
+      intImg[cy1 * stride + cx0] +
+      intImg[cy0 * stride + cx0];
+    return sum / area;
+  };
+
+  const minSampleDim = Math.min(sw, sh);
+  const candidateFracs = [0.24, 0.30, 0.36, 0.44, 0.52, 0.60];
+  let bestScore = -1;
+  let bestBox = null;
+
+  for (const frac of candidateFracs) {
+    const boxS = Math.max(14, Math.round(minSampleDim * frac));
+    const step = Math.max(2, Math.round(boxS * 0.12));
+    // Search upper 75% of image where portrait heads reside
+    const maxY = Math.max(0, Math.min(sh - boxS, Math.round(sh * 0.72 - boxS * 0.5)));
+
+    for (let y = 0; y <= maxY; y += step) {
+      for (let x = 0; x <= sw - boxS; x += step) {
+        // Core face region (center 64% horizontally, 18%..82% vertically)
+        const coreSkin = rectMean(
+          skinInt,
+          x + boxS * 0.18,
+          y + boxS * 0.18,
+          x + boxS * 0.82,
+          y + boxS * 0.82
+        );
+        if (coreSkin < 0.22) continue;
+
+        // Eye/brow/mouth facial detail density inside the core face
+        const faceDetail = rectMean(
+          edgeInt,
+          x + boxS * 0.16,
+          y + boxS * 0.24,
+          x + boxS * 0.84,
+          y + boxS * 0.78
+        );
+
+        // Penalize uniform warm background / torso slabs where left & right flanks are also solid skin
+        const outerPad = boxS * 0.28;
+        const leftSkin = x > 2 ? rectMean(skinInt, x - outerPad, y + boxS * 0.15, x, y + boxS * 0.85) : 0;
+        const rightSkin = x + boxS < sw - 2 ? rectMean(skinInt, x + boxS, y + boxS * 0.15, x + boxS + outerPad, y + boxS * 0.85) : 0;
+        const surroundSkin = 0.5 * (leftSkin + rightSkin);
+
+        // Portrait prior: faces usually sit near horizontal center and upper-mid vertical band
+        const cxNorm = (x + boxS * 0.5) / sw;
+        const cyNorm = (y + boxS * 0.5) / sh;
+        const centerPrior = 1.0 - Math.abs(cxNorm - 0.5) * 0.35;
+        const upperPrior = 1.0 - Math.abs(cyNorm - 0.34) * 0.45;
+
+        const score =
+          (coreSkin * 1.15 - surroundSkin * 0.55) *
+          (0.45 + faceDetail * 1.2) *
+          Math.max(0.4, centerPrior * upperPrior);
+
+        if (score > bestScore) {
+          bestScore = score;
+          bestBox = { x, y, size: boxS };
+        }
       }
     }
   }
 
-  const totalSamplePx = sw * sh;
-  if (count > totalSamplePx * 0.035 && count < totalSamplePx * 0.72) {
-    const cx = (sumX / count) / scale;
-    const cy = (sumY / count) / scale;
-    const bw = ((maxX - minX) / scale);
-    const bh = ((maxY - minY) / scale);
-    const boxSize = Math.min(Math.max(w, h), Math.max(Math.min(w, h) * 0.52, Math.max(bw, bh) * 1.48));
+  if (bestBox && bestScore > 0.16) {
+    // Expand tight detected face cluster by ~25% forehead/chin margin (1.26x)
+    const rawSize = (bestBox.size / scale) * 1.26;
+    const size = Math.round(Math.max(minDim * 0.26, Math.min(minDim * 0.70, rawSize)));
+    const cx = (bestBox.x + bestBox.size * 0.5) / scale;
+    const cy = (bestBox.y + bestBox.size * 0.47) / scale;
     return [{
-      x: Math.round(cx - boxSize * 0.5),
-      y: Math.round(cy - boxSize * 0.52),
-      size: Math.round(boxSize),
+      x: Math.round(cx - size * 0.5),
+      y: Math.round(cy - size * 0.5),
+      size,
       detectedByApi: false
     }];
   }
 
-  // Portrait full-frame square fallback centered slightly above middle
-  const size = Math.min(w, h);
+  // Tight upper-center portrait fallback (~58% of min side, never full torso/background)
+  const fallbackSize = Math.round(minDim * 0.58);
   return [{
-    x: Math.round((w - size) * 0.5),
-    y: Math.round(Math.max(0, (h - size) * 0.28)),
-    size,
+    x: Math.round((w - fallbackSize) * 0.5),
+    y: Math.round(Math.max(0, h * 0.08)),
+    size: fallbackSize,
     detectedByApi: false
   }];
 }
@@ -571,9 +761,10 @@ export class ClarixAIEngine {
       const srcCtx = safe.canvas.getContext('2d', { willReadFrequently: true });
       const srcData = srcCtx.getImageData(0, 0, inW, inH).data;
 
-      // Adaptive tile sizing: 256px desktop, 192px mobile, 16px overlap
-      const baseTileSize = mobile ? 192 : 256;
-      const overlap = 16;
+      // Fast WASM-optimized adaptive tile sizing: 384px desktop, 256px mobile, 12px overlap
+      // Processes ~640-720px images in 4 tiles instead of 12 (~3x faster on WASM CPU)
+      const baseTileSize = mobile ? 256 : 384;
+      const overlap = 12;
       const step = Math.max(64, baseTileSize - overlap * 2);
 
       const cols = Math.max(1, Math.ceil(inW / step));
@@ -752,15 +943,16 @@ export class ClarixAIEngine {
 
   /**
    * Mode 2: Face & Portrait Enhance (Remini-style GFPGAN v1.4, lazy-loaded).
-   * Optionally upscales background 2x first, then restores portrait face(s) at 512x512
-   * with feathered elliptical compositing.
+   * Uses tight square head cropping (~25% forehead/chin margin), strict RGB [-1, 1]
+   * normalization/denormalization, high-frequency natural texture preservation
+   * (`original - blurred_original`) for realistic pores/beard detail, and optional 2x background upscale.
    */
-  async runFaceEnhance(sourceCanvas, { upscaleBackground = true, onProgress, signal } = {}) {
+  async runFaceEnhance(sourceCanvas, { upscaleBackground = false, onProgress, signal } = {}) {
     const mobile = isMobileOrLowMemory();
     const safe = prepareSafeInputCanvas(sourceCanvas, mobile ? 768 : 1024);
 
     try {
-      // Step 1: Prepare crisp base canvas (either 2x Real-ESRGAN background or 2x high-quality resize)
+      // Step 1: Prepare base canvas (fast direct copy by default, or optional 2x Real-ESRGAN background)
       let baseCanvas;
       if (upscaleBackground) {
         const bgRes = await this.runUpscale(safe.canvas, {
@@ -791,11 +983,13 @@ export class ClarixAIEngine {
       const { session, provider } = await this.getSession(
         'face',
         (p) => {
+          const basePct = upscaleBackground ? 45 : 5;
+          const spanPct = upscaleBackground ? 35 : 70;
           onProgress?.({
             ...p,
             percent: p.stage === 'download'
-              ? Math.round(45 + p.percent * 0.35)
-              : 82
+              ? Math.round(basePct + (p.percent / 100) * spanPct)
+              : 80
           });
         },
         signal
@@ -810,7 +1004,7 @@ export class ClarixAIEngine {
         stage: 'tiles',
         percent: 84,
         title: 'Detecting & Restoring Face…',
-        subtitle: 'Running GFPGAN v1.4 neural portrait reconstruction (512×512)',
+        subtitle: 'Running GFPGAN v1.4 tight head restoration (512×512)',
         extra: `${epLabel} • GFPGAN`
       });
       await nextFrame();
@@ -833,17 +1027,14 @@ export class ClarixAIEngine {
           if (signal?.aborted) throw new DOMException('Cancelled', 'AbortError');
 
           const box = faceBoxes[idx];
-          // Clamp crop square cleanly within canvas bounds
-          const size = Math.max(64, Math.min(box.size, baseCanvas.width, baseCanvas.height));
-          const sx = Math.max(0, Math.min(baseCanvas.width - size, box.x));
-          const sy = Math.max(0, Math.min(baseCanvas.height - size, box.y));
+          const size = Math.max(64, Math.min(box.size, Math.max(baseCanvas.width, baseCanvas.height)));
+          const centeredBox = { x: box.x, y: box.y, size };
 
-          cropCtx.clearRect(0, 0, 512, 512);
-          cropCtx.imageSmoothingEnabled = true;
-          cropCtx.imageSmoothingQuality = 'high';
-          cropCtx.drawImage(baseCanvas, sx, sy, size, size, 0, 0, 512, 512);
+          // Smooth high-quality centered 512x512 tight head crop (preserves face alignment)
+          drawCenteredSquareCrop(baseCanvas, centeredBox, cropCtx, 512);
 
           const cropImgData = cropCtx.getImageData(0, 0, 512, 512);
+          // Strict RGB float32 normalized to [-1, 1]: (pixel / 127.5) - 1.0
           const inputArr = imageDataToNCHW(cropImgData, '-1_1');
 
           let inputTensor = null;
@@ -854,38 +1045,79 @@ export class ClarixAIEngine {
             const outTensor = outputs[outputName];
             const outData = await outTensor.getData();
 
+            // High-frequency detail pass from original crop (original - blurred_original)
+            // Preserves natural skin pores, beard hairs & micro-texture so output never looks waxy
+            const blurredOrig = boxBlurRGBA(cropImgData.data, 512, 512, 2);
+            const origBytes = cropImgData.data;
+
             const outImg = restoredCtx.createImageData(512, 512);
             const dst = outImg.data;
             const plane = 512 * 512;
-            for (let i = 0, p = 0; i < plane; i++, p += 4) {
-              const r = (outData[i] + 1.0) * 127.5;
-              const g = (outData[plane + i] + 1.0) * 127.5;
-              const b = (outData[2 * plane + i] + 1.0) * 127.5;
-              dst[p] = Math.max(0, Math.min(255, Math.round(r)));
-              dst[p + 1] = Math.max(0, Math.min(255, Math.round(g)));
-              dst[p + 2] = Math.max(0, Math.min(255, Math.round(b)));
+
+            // Compute subtle RGB tone match over center face to prevent lighting shift
+            let origMeanR = 0, origMeanG = 0, origMeanB = 0;
+            let genMeanR = 0, genMeanG = 0, genMeanB = 0;
+            let sampleCount = 0;
+            for (let y = 128; y < 384; y += 4) {
+              for (let x = 128; x < 384; x += 4) {
+                const i = y * 512 + x;
+                const p = i * 4;
+                origMeanR += origBytes[p];
+                origMeanG += origBytes[p + 1];
+                origMeanB += origBytes[p + 2];
+                genMeanR += (Math.max(-1, Math.min(1, outData[i])) + 1.0) * 127.5;
+                genMeanG += (Math.max(-1, Math.min(1, outData[plane + i])) + 1.0) * 127.5;
+                genMeanB += (Math.max(-1, Math.min(1, outData[2 * plane + i])) + 1.0) * 127.5;
+                sampleCount++;
+              }
+            }
+            const shiftR = Math.max(-14, Math.min(14, ((origMeanR - genMeanR) / sampleCount) * 0.45));
+            const shiftG = Math.max(-14, Math.min(14, ((origMeanG - genMeanG) / sampleCount) * 0.45));
+            const shiftB = Math.max(-14, Math.min(14, ((origMeanB - genMeanB) / sampleCount) * 0.45));
+
+            const detailBlend = 0.42;
+            const clampDetail = (d) => Math.max(-28, Math.min(28, d));
+
+            for (let i = 0, p = 0, bIdx = 0; i < plane; i++, p += 4, bIdx += 3) {
+              // Strict RGB [-1, 1] -> [0, 255] denormalization
+              const gr = (Math.max(-1.0, Math.min(1.0, outData[i])) + 1.0) * 127.5;
+              const gg = (Math.max(-1.0, Math.min(1.0, outData[plane + i])) + 1.0) * 127.5;
+              const gb = (Math.max(-1.0, Math.min(1.0, outData[2 * plane + i])) + 1.0) * 127.5;
+
+              // Original high-frequency micro-texture (pores, beard, eyelashes)
+              const hfR = clampDetail(origBytes[p] - blurredOrig[bIdx]) * detailBlend;
+              const hfG = clampDetail(origBytes[p + 1] - blurredOrig[bIdx + 1]) * detailBlend;
+              const hfB = clampDetail(origBytes[p + 2] - blurredOrig[bIdx + 2]) * detailBlend;
+
+              dst[p] = Math.max(0, Math.min(255, Math.round(gr + shiftR + hfR)));
+              dst[p + 1] = Math.max(0, Math.min(255, Math.round(gg + shiftG + hfG)));
+              dst[p + 2] = Math.max(0, Math.min(255, Math.round(gb + shiftB + hfB)));
               dst[p + 3] = 255;
             }
             restoredCtx.putImageData(outImg, 0, 0);
 
-            // Apply soft elliptical radial feather mask so restored portrait blends invisibly into background
+            // Apply soft portrait-oval feather mask so restored head blends seamlessly with zero edge halo
             const maskedCanvas = document.createElement('canvas');
             maskedCanvas.width = 512;
             maskedCanvas.height = 512;
             const mctx = maskedCanvas.getContext('2d');
             mctx.drawImage(restoredFaceCanvas, 0, 0);
             mctx.globalCompositeOperation = 'destination-in';
-            const grad = mctx.createRadialGradient(256, 256, 150, 256, 256, 254);
+            mctx.save();
+            mctx.translate(256, 256);
+            mctx.scale(0.88, 1.0);
+            const grad = mctx.createRadialGradient(0, 0, 145, 0, 0, 248);
             grad.addColorStop(0, 'rgba(0,0,0,1)');
-            grad.addColorStop(0.72, 'rgba(0,0,0,0.96)');
+            grad.addColorStop(0.68, 'rgba(0,0,0,0.95)');
             grad.addColorStop(1, 'rgba(0,0,0,0)');
             mctx.fillStyle = grad;
-            mctx.fillRect(0, 0, 512, 512);
+            mctx.fillRect(-300, -300, 600, 600);
+            mctx.restore();
 
             baseCtx.save();
             baseCtx.imageSmoothingEnabled = true;
             baseCtx.imageSmoothingQuality = 'high';
-            baseCtx.drawImage(maskedCanvas, 0, 0, 512, 512, sx, sy, size, size);
+            baseCtx.drawImage(maskedCanvas, 0, 0, 512, 512, centeredBox.x, centeredBox.y, size, size);
             baseCtx.restore();
 
             disposeCanvas(maskedCanvas);

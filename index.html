@@ -382,19 +382,19 @@
             <div class="subpanel-row">
               <span class="subpanel-label">Output Resolution</span>
               <div class="segmented-control" role="group" aria-label="Upscale factor">
-                <button type="button" class="seg-btn" data-scale="2">2&times; HD</button>
-                <button type="button" class="seg-btn active" data-scale="4">4&times; Ultra</button>
+                <button type="button" class="seg-btn active" data-scale="2">2&times; HD</button>
+                <button type="button" class="seg-btn" data-scale="4">4&times; Ultra</button>
               </div>
             </div>
-            <p class="subpanel-desc">Tiled neural inference (256px tiles, 16px overlap) unblurs textures &amp; edges safely without crashing mobile memory.</p>
+            <p class="subpanel-desc">Fast tiled neural inference (384px desktop / 256px mobile tiles, 12px overlap) unblurs textures &amp; edges safely without crashing mobile memory.</p>
           </div>
 
           <!-- Sub-panel: Face Enhance Options -->
           <div id="faceOptions" class="mode-subpanel hidden">
             <div class="subpanel-row">
-              <label class="toggle-row" for="faceBgUpscaleToggle">
+              <label class="toggle-row" for="faceUpscaleBg">
                 <span class="subpanel-label">Also 2&times; Upscale Background</span>
-                <input id="faceBgUpscaleToggle" type="checkbox" class="toggle-input" checked />
+                <input id="faceUpscaleBg" type="checkbox" class="toggle-input" />
                 <span class="toggle-track"></span>
               </label>
             </div>
@@ -438,7 +438,7 @@
             <svg class="icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <path d="m12 3-1.912 5.813a2 2 0 0 1-1.275 1.275L3 12l5.813 1.912a2 2 0 0 1 1.275 1.275L12 21l1.912-5.813a2 2 0 0 1 1.275-1.275L21 12l-5.813-1.912a2 2 0 0 1-1.275-1.275L12 3Z"/>
             </svg>
-            <span id="enhanceBtnText">Enhance 4&times; HD</span>
+            <span id="enhanceBtnText">Enhance 2&times; HD</span>
           </button>
         </div>
 
