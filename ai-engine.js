@@ -5,7 +5,7 @@
  * using zero-copy Transferable ArrayBuffers.
  */
 
-import { applySmartFrameClarityAndTone, upscaleCanvasLanczos2x } from './filters.js';
+import { applySmartFrameClarityAndTone } from './filters.js';
 
 const MODEL_CACHE_NAME = 'clarix-onnx-models-v1';
 
@@ -232,11 +232,11 @@ async function detectPortraitFaceBoxes(canvas, { requireHighConfidence = false }
       if (faces && faces.length > 0) {
         return faces.map((f) => {
           const b = f.boundingBox;
-          // Wide 1.95x crop shifted +22% downward covers full head, hair, chin, neck & upper shirt collar
+          // Standard centered head crop (1.42x padding with +4% slight chin allowance) for peak GFPGAN sharpness
           const baseDim = Math.max(b.width, b.height);
-          const size = Math.round(baseDim * 1.95);
+          const size = Math.round(baseDim * 1.42);
           const cx = b.x + b.width * 0.5;
-          const cy = b.y + b.height * 0.5 + baseDim * 0.22;
+          const cy = b.y + b.height * 0.5 + baseDim * 0.04;
           return {
             x: Math.round(cx - size * 0.5),
             y: Math.round(cy - size * 0.5),
@@ -377,12 +377,12 @@ async function detectPortraitFaceBoxes(canvas, { requireHighConfidence = false }
 
   const minScoreThreshold = requireHighConfidence ? 0.24 : 0.16;
   if (bestBox && bestScore > minScoreThreshold) {
-    // Wide 1.95x crop shifted +22% downward covers full head, hair, chin, neck & upper shirt collar
+    // Standard centered head crop (1.42x padding with +4% slight chin allowance)
     const headDim = bestBox.size / scale;
-    const rawSize = headDim * 1.95;
-    const size = Math.round(Math.max(minDim * 0.40, Math.min(Math.max(w, h) * 0.96, rawSize)));
+    const rawSize = headDim * 1.42;
+    const size = Math.round(Math.max(minDim * 0.28, Math.min(minDim * 0.85, rawSize)));
     const cx = (bestBox.x + bestBox.size * 0.5) / scale;
-    const cy = (bestBox.y + bestBox.size * 0.5) / scale + headDim * 0.22;
+    const cy = (bestBox.y + bestBox.size * 0.5) / scale + headDim * 0.04;
     return [{
       x: Math.round(cx - size * 0.5),
       y: Math.round(cy - size * 0.5),
@@ -395,42 +395,36 @@ async function detectPortraitFaceBoxes(canvas, { requireHighConfidence = false }
     return [];
   }
 
-  const fallbackSize = Math.round(minDim * 0.86);
+  const fallbackSize = Math.round(minDim * 0.65);
   return [{
     x: Math.round((w - fallbackSize) * 0.5),
-    y: Math.round(Math.max(0, h * 0.12)),
+    y: Math.round(Math.max(0, (h - fallbackSize) * 0.30)),
     size: fallbackSize,
     detectedByApi: false
   }];
 }
 
 /**
- * Asymmetric vertical-downward feather mask for seamless head + chin + neck + collar blending:
- * - Centered slightly upper-mid (y = 236) with extended downward radius (ryDown = 1.06 * half)
- *   so the feather extends smoothly down across the neck & upper shirt collar.
- * - Inner solid core (r <= 0.40): alpha = 255
- * - Soft cosine + cubic falloff (0.40 -> 0.98): zero visible chin/jawline separation seam
+ * Smooth centered elliptical feather mask for crisp head restoration without halos:
+ * - Inner solid core (r <= 0.55): alpha = 255
+ * - Smooth cubic falloff (0.55 -> 0.96): alpha = 255 * (1 - t)^3
+ * - Outer border (r >= 0.96): alpha = 0
  */
 function applyWideFeatheredAlpha(rgba, size = 512) {
   const half = size * 0.5;
-  const cx = half;
-  const cy = size * 0.4609375; // 236px on 512px canvas
   const rx = half * 0.94;
-  const ryUp = half * 0.90;
-  const ryDown = half * 1.06;
-  const coreR = 0.40;
-  const edgeR = 0.98;
+  const ry = half * 0.98;
+  const coreR = 0.55;
+  const edgeR = 0.96;
   const invSpan = 1.0 / (edgeR - coreR);
 
   for (let y = 0; y < size; y++) {
-    const dyRaw = y + 0.5 - cy;
-    const ry = dyRaw >= 0.0 ? ryDown : ryUp;
-    const dy = dyRaw / ry;
+    const dy = (y + 0.5 - half) / ry;
     const dySq = dy * dy;
     const rowOff = y * size * 4;
 
     for (let x = 0; x < size; x++) {
-      const dx = (x + 0.5 - cx) / rx;
+      const dx = (x + 0.5 - half) / rx;
       const r = Math.sqrt(dx * dx + dySq);
       let a;
       if (r <= coreR) {
@@ -439,10 +433,8 @@ function applyWideFeatheredAlpha(rgba, size = 512) {
         a = 0;
       } else {
         const t = (r - coreR) * invSpan;
-        const cosW = 0.5 * (1.0 + Math.cos(Math.PI * t));
         const u = 1.0 - t;
-        const cubicW = u * u * u;
-        a = Math.round(255 * (0.65 * cosW + 0.35 * cubicW));
+        a = Math.round(255 * u * u * u);
       }
       rgba[rowOff + x * 4 + 3] = a;
     }
@@ -653,16 +645,18 @@ export class ClarixAIEngine {
   }
 
   /**
-   * Default Auto Mode: Smart HD & Face Restore (~12-18s first run, ~2-5s on subsequent photos).
-   * - Portrait path (when a face is detected): skips slow tiled Real-ESRGAN and performs an instant
-   *   high-quality 2x Lanczos-3 upscale (<20ms), followed immediately by cached-session face restoration
-   *   (1.95x +22% downward crop, asymmetric neck feathering, 0.85 blend, dual-zone skin-tone matching)
-   *   and the full-frame 3-scale iterative deconvolution & local clarity pass + dark selfie tone recovery.
-   * - General non-face path: runs fast single-tile super-resolution + 3-scale clarity pass.
+   * Default Auto Mode: Smart HD & Face Restore (~12-18s on first run).
+   * 1) Always runs fast single-tile Real-ESRGAN (`realesr-general-x4v3`) on the full image
+   *    (capped at 448px longest side so step=488 processes in 1 single tile) to genuinely
+   *    deblur & reconstruct suits, ties, collars, clothing, and background details.
+   * 2) When a portrait face is detected, runs GFPGAN v1.4 on a clean standard centered head crop
+   *    (1.42x padding, +4% chin allowance) and composites onto the Real-ESRGAN frame using a
+   *    smooth elliptical feather (r <= 0.55 solid core -> 0.0 at r = 0.96, 0.85 blend).
+   * 3) Finishes with clean single-pass subtle edge-aware clarity + dark-selfie tone recovery.
    */
   async runSmartEnhance(sourceCanvas, { enhanceFaces = true, onProgress, signal } = {}) {
-    const mobile = isMobileOrLowMemory();
-    const safe = prepareSafeInputCanvas(sourceCanvas, mobile ? 768 : 960);
+    const smartMaxInput = 448;
+    const safe = prepareSafeInputCanvas(sourceCanvas, smartMaxInput);
 
     try {
       const detectedBoxes = enhanceFaces
@@ -670,29 +664,26 @@ export class ClarixAIEngine {
         : [];
       const shouldRestoreFace = enhanceFaces && detectedBoxes.length > 0;
 
-      let baseCanvas = null;
+      // Step 1: Single-tile Real-ESRGAN full-frame AI super-resolution (448px max side, 512px tile -> 1 tile)
+      const hdRes = await this.runUpscale(safe.canvas, {
+        targetScale: 4,
+        maxSideOverride: smartMaxInput,
+        tileSizeOverride: 512,
+        signal,
+        progressScale: shouldRestoreFace ? 0.50 : 0.92,
+        onProgress
+      });
+
+      const baseCanvas = hdRes.canvas;
       let restoredFaceBoxes = [];
 
       if (shouldRestoreFace) {
-        if (signal?.aborted) throw new DOMException('Cancelled', 'AbortError');
-
-        onProgress?.({
-          stage: 'tiles',
-          percent: 14,
-          title: 'Sharpening & Enhancing Details...',
-          subtitle: 'Upscaling portrait clarity to 2× HD',
-          extra: 'Instant HD'
-        });
-
-        // Fast high-quality 2x Lanczos-3 / bicubic upscale (<20ms GPU) instead of slow Real-ESRGAN tiles
-        baseCanvas = upscaleCanvasLanczos2x(safe.canvas);
-
         if (signal?.aborted) {
           disposeCanvas(baseCanvas);
           throw new DOMException('Cancelled', 'AbortError');
         }
 
-        // Scale detected 1.95x/+22% face-neck box(es) cleanly to the 2x HD canvas
+        // Step 2: Scale standard centered head box(es) cleanly to the Real-ESRGAN 4x HD canvas
         const scaleX = baseCanvas.width / safe.safeWidth;
         const scaleY = baseCanvas.height / safe.safeHeight;
         const scaledBoxes = detectedBoxes.map((b) => ({
@@ -728,8 +719,8 @@ export class ClarixAIEngine {
           {
             type: 'faceRestore',
             crops: cropBuffers,
-            progressBase: 16,
-            progressSpan: 68
+            progressBase: 50,
+            progressSpan: 38
           },
           cropBuffers,
           { onProgress, signal }
@@ -748,12 +739,11 @@ export class ClarixAIEngine {
           for (let idx = 0; idx < workerRes.restoredBuffers.length; idx++) {
             const box = centeredBoxes[idx];
             const rgba = new Uint8ClampedArray(workerRes.restoredBuffers[idx]);
-            // Asymmetric vertical-downward cosine/cubic feather across chin, neck & collar
+            // Clean smooth elliptical feather (r <= 0.55 solid core -> 0.0 at r = 0.96)
             applyWideFeatheredAlpha(rgba, 512);
             restoredCtx.putImageData(new ImageData(rgba, 512, 512), 0, 0);
 
             baseCtx.save();
-            // Seamless 0.85 blend weight over Lanczos 2x base
             baseCtx.globalAlpha = 0.85;
             baseCtx.imageSmoothingEnabled = true;
             baseCtx.imageSmoothingQuality = 'high';
@@ -763,18 +753,6 @@ export class ClarixAIEngine {
         } finally {
           disposeCanvas(restoredCanvas);
         }
-      } else {
-        // Non-portrait general scene: fast single-tile super-resolution (max 512px input)
-        const smartSceneMax = 512;
-        const hdRes = await this.runUpscale(safe.canvas, {
-          targetScale: 4,
-          maxSideOverride: smartSceneMax,
-          tileSizeOverride: mobile ? 384 : 512,
-          signal,
-          progressScale: 0.90,
-          onProgress
-        });
-        baseCanvas = hdRes.canvas;
       }
 
       if (signal?.aborted) {
@@ -782,12 +760,12 @@ export class ClarixAIEngine {
         throw new DOMException('Cancelled', 'AbortError');
       }
 
-      // Full-frame 3-Scale Iterative Deconvolution & Local Clarity + Dark Selfie Tone Recovery
+      // Step 3: Clean single-pass subtle edge-aware clarity + dark-selfie luminance recovery
       onProgress?.({
         stage: 'finalize',
         percent: 94,
         title: 'Finalizing HD Photo...',
-        subtitle: 'Deblurring clothing, details, and balancing lighting',
+        subtitle: 'Polishing natural clarity and lighting',
         extra: 'Almost done'
       });
 
