@@ -589,27 +589,58 @@ async function handleFaceRestore(msg, signal) {
       const plane = 512 * 512;
       const outRGBA = new Uint8ClampedArray(plane * 4);
 
-      // Subtle center-face tone match so lighting stays consistent with surrounding photo
-      let origMeanR = 0, origMeanG = 0, origMeanB = 0;
-      let genMeanR = 0, genMeanG = 0, genMeanB = 0;
+      // Exact per-channel mean & standard deviation skin-tone matching in the inner face/neck core
+      // (blended at 85%) so the restored head never looks brighter, paler, or tinted vs neck & ears
+      let origSumR = 0, origSumG = 0, origSumB = 0;
+      let origSqR = 0, origSqG = 0, origSqB = 0;
+      let genSumR = 0, genSumG = 0, genSumB = 0;
+      let genSqR = 0, genSqG = 0, genSqB = 0;
       let sampleCount = 0;
-      for (let y = 128; y < 384; y += 4) {
-        for (let x = 128; x < 384; x += 4) {
+
+      for (let y = 96; y < 416; y += 2) {
+        const dy = (y - 256) / 168;
+        for (let x = 96; x < 416; x += 2) {
+          const dx = (x - 256) / 160;
+          if (dx * dx + dy * dy > 1.0) continue;
+
           const i = y * 512 + x;
           const p = i * 4;
-          origMeanR += origBytes[p];
-          origMeanG += origBytes[p + 1];
-          origMeanB += origBytes[p + 2];
-          genMeanR += (Math.max(-1.0, Math.min(1.0, outData[i])) + 1.0) * 127.5;
-          genMeanG += (Math.max(-1.0, Math.min(1.0, outData[plane + i])) + 1.0) * 127.5;
-          genMeanB += (Math.max(-1.0, Math.min(1.0, outData[2 * plane + i])) + 1.0) * 127.5;
+          const or = origBytes[p];
+          const og = origBytes[p + 1];
+          const ob = origBytes[p + 2];
+          const gr = (Math.max(-1.0, Math.min(1.0, outData[i])) + 1.0) * 127.5;
+          const gg = (Math.max(-1.0, Math.min(1.0, outData[plane + i])) + 1.0) * 127.5;
+          const gb = (Math.max(-1.0, Math.min(1.0, outData[2 * plane + i])) + 1.0) * 127.5;
+
+          origSumR += or; origSumG += og; origSumB += ob;
+          origSqR += or * or; origSqG += og * og; origSqB += ob * ob;
+          genSumR += gr; genSumG += gg; genSumB += gb;
+          genSqR += gr * gr; genSqG += gg * gg; genSqB += gb * gb;
           sampleCount++;
         }
       }
-      const shiftR = Math.max(-14, Math.min(14, ((origMeanR - genMeanR) / sampleCount) * 0.45));
-      const shiftG = Math.max(-14, Math.min(14, ((origMeanG - genMeanG) / sampleCount) * 0.45));
-      const shiftB = Math.max(-14, Math.min(14, ((origMeanB - genMeanB) / sampleCount) * 0.45));
 
+      const invN = 1.0 / Math.max(1, sampleCount);
+      const origMeanR = origSumR * invN;
+      const origMeanG = origSumG * invN;
+      const origMeanB = origSumB * invN;
+      const genMeanR = genSumR * invN;
+      const genMeanG = genSumG * invN;
+      const genMeanB = genSumB * invN;
+
+      const origStdR = Math.sqrt(Math.max(1.0, origSqR * invN - origMeanR * origMeanR));
+      const origStdG = Math.sqrt(Math.max(1.0, origSqG * invN - origMeanG * origMeanG));
+      const origStdB = Math.sqrt(Math.max(1.0, origSqB * invN - origMeanB * origMeanB));
+      const genStdR = Math.sqrt(Math.max(1.0, genSqR * invN - genMeanR * genMeanR));
+      const genStdG = Math.sqrt(Math.max(1.0, genSqG * invN - genMeanG * genMeanG));
+      const genStdB = Math.sqrt(Math.max(1.0, genSqB * invN - genMeanB * genMeanB));
+
+      const scaleR = Math.max(0.72, Math.min(1.32, origStdR / Math.max(8.0, genStdR)));
+      const scaleG = Math.max(0.72, Math.min(1.32, origStdG / Math.max(8.0, genStdG)));
+      const scaleB = Math.max(0.72, Math.min(1.32, origStdB / Math.max(8.0, genStdB)));
+
+      const toneMatchWeight = 0.85;
+      const keepRawWeight = 1.0 - toneMatchWeight;
       const detailBlend = 0.42;
       const clampDetail = (d) => Math.max(-28, Math.min(28, d));
 
@@ -618,13 +649,22 @@ async function handleFaceRestore(msg, signal) {
         const gg = (Math.max(-1.0, Math.min(1.0, outData[plane + i])) + 1.0) * 127.5;
         const gb = (Math.max(-1.0, Math.min(1.0, outData[2 * plane + i])) + 1.0) * 127.5;
 
+        // Per-channel mean + std-dev skin-tone transfer blended at 85%
+        const mr = (gr - genMeanR) * scaleR + origMeanR;
+        const mg = (gg - genMeanG) * scaleG + origMeanG;
+        const mb = (gb - genMeanB) * scaleB + origMeanB;
+
+        const tr = gr * keepRawWeight + mr * toneMatchWeight;
+        const tg = gg * keepRawWeight + mg * toneMatchWeight;
+        const tb = gb * keepRawWeight + mb * toneMatchWeight;
+
         const hfR = clampDetail(origBytes[p] - blurredOrig[bIdx]) * detailBlend;
         const hfG = clampDetail(origBytes[p + 1] - blurredOrig[bIdx + 1]) * detailBlend;
         const hfB = clampDetail(origBytes[p + 2] - blurredOrig[bIdx + 2]) * detailBlend;
 
-        outRGBA[p] = Math.max(0, Math.min(255, Math.round(gr + shiftR + hfR)));
-        outRGBA[p + 1] = Math.max(0, Math.min(255, Math.round(gg + shiftG + hfG)));
-        outRGBA[p + 2] = Math.max(0, Math.min(255, Math.round(gb + shiftB + hfB)));
+        outRGBA[p] = Math.max(0, Math.min(255, Math.round(tr + hfR)));
+        outRGBA[p + 1] = Math.max(0, Math.min(255, Math.round(tg + hfG)));
+        outRGBA[p + 2] = Math.max(0, Math.min(255, Math.round(tb + hfB)));
         outRGBA[p + 3] = 255;
       }
 

@@ -220,9 +220,11 @@ async function detectPortraitFaceBoxes(canvas, { requireHighConfidence = false }
       if (faces && faces.length > 0) {
         return faces.map((f) => {
           const b = f.boundingBox;
-          const size = Math.round(Math.max(b.width, b.height) * 1.28);
+          // Wide 1.75x crop shifted +12% downward covers full head, hair, ears, jaw & upper neck
+          const baseDim = Math.max(b.width, b.height);
+          const size = Math.round(baseDim * 1.75);
           const cx = b.x + b.width * 0.5;
-          const cy = b.y + b.height * 0.46;
+          const cy = b.y + b.height * 0.5 + baseDim * 0.12;
           return {
             x: Math.round(cx - size * 0.5),
             y: Math.round(cy - size * 0.5),
@@ -363,10 +365,12 @@ async function detectPortraitFaceBoxes(canvas, { requireHighConfidence = false }
 
   const minScoreThreshold = requireHighConfidence ? 0.24 : 0.16;
   if (bestBox && bestScore > minScoreThreshold) {
-    const rawSize = (bestBox.size / scale) * 1.26;
-    const size = Math.round(Math.max(minDim * 0.26, Math.min(minDim * 0.70, rawSize)));
+    // Wide 1.75x crop shifted +12% downward covers full head, hair edges, ears, jawline & upper neck
+    const headDim = bestBox.size / scale;
+    const rawSize = headDim * 1.75;
+    const size = Math.round(Math.max(minDim * 0.36, Math.min(minDim * 0.94, rawSize)));
     const cx = (bestBox.x + bestBox.size * 0.5) / scale;
-    const cy = (bestBox.y + bestBox.size * 0.47) / scale;
+    const cy = (bestBox.y + bestBox.size * 0.5) / scale + headDim * 0.12;
     return [{
       x: Math.round(cx - size * 0.5),
       y: Math.round(cy - size * 0.5),
@@ -379,13 +383,50 @@ async function detectPortraitFaceBoxes(canvas, { requireHighConfidence = false }
     return [];
   }
 
-  const fallbackSize = Math.round(minDim * 0.58);
+  const fallbackSize = Math.round(minDim * 0.78);
   return [{
     x: Math.round((w - fallbackSize) * 0.5),
-    y: Math.round(Math.max(0, h * 0.08)),
+    y: Math.round(Math.max(0, h * 0.10)),
     size: fallbackSize,
     detectedByApi: false
   }];
+}
+
+/**
+ * Applies a wide, mathematically smooth cubic ease-out radial/elliptical feather mask
+ * directly to a 512x512 RGBA array:
+ * - Inner solid core (radius <= 0.48): alpha = 255
+ * - Smooth cubic ease-out transition (0.48 -> 0.98): alpha = 255 * (1 - t)^3
+ * - Outer border (radius >= 0.98): alpha = 0 (zero visible cutout seam)
+ */
+function applyWideFeatheredAlpha(rgba, size = 512) {
+  const half = size * 0.5;
+  const rx = half * 0.96;
+  const ry = half * 0.98;
+  const coreR = 0.48;
+  const edgeR = 0.98;
+  const invSpan = 1.0 / (edgeR - coreR);
+
+  for (let y = 0; y < size; y++) {
+    const dy = (y + 0.5 - half) / ry;
+    const dySq = dy * dy;
+    const rowOff = y * size * 4;
+    for (let x = 0; x < size; x++) {
+      const dx = (x + 0.5 - half) / rx;
+      const r = Math.sqrt(dx * dx + dySq);
+      let a;
+      if (r <= coreR) {
+        a = 255;
+      } else if (r >= edgeR) {
+        a = 0;
+      } else {
+        const t = (r - coreR) * invSpan;
+        const u = 1.0 - t;
+        a = Math.round(255 * u * u * u);
+      }
+      rgba[rowOff + x * 4 + 3] = a;
+    }
+  }
 }
 
 /**
@@ -683,43 +724,24 @@ export class ClarixAIEngine {
         restoredCanvas.height = 512;
         const restoredCtx = restoredCanvas.getContext('2d');
 
-        const maskedCanvas = document.createElement('canvas');
-        maskedCanvas.width = 512;
-        maskedCanvas.height = 512;
-        const mctx = maskedCanvas.getContext('2d');
-
         try {
           for (let idx = 0; idx < workerRes.restoredBuffers.length; idx++) {
             const box = centeredBoxes[idx];
             const rgba = new Uint8ClampedArray(workerRes.restoredBuffers[idx]);
+            // Wide cubic ease-out radial/elliptical feather (solid core 0.48 -> 0.0 at 0.98)
+            applyWideFeatheredAlpha(rgba, 512);
             restoredCtx.putImageData(new ImageData(rgba, 512, 512), 0, 0);
 
-            mctx.globalCompositeOperation = 'source-over';
-            mctx.clearRect(0, 0, 512, 512);
-            mctx.drawImage(restoredCanvas, 0, 0);
-            mctx.globalCompositeOperation = 'destination-in';
-            mctx.save();
-            mctx.translate(256, 256);
-            mctx.scale(0.88, 1.0);
-            const grad = mctx.createRadialGradient(0, 0, 145, 0, 0, 248);
-            grad.addColorStop(0, 'rgba(0,0,0,1)');
-            grad.addColorStop(0.68, 'rgba(0,0,0,0.94)');
-            grad.addColorStop(1, 'rgba(0,0,0,0)');
-            mctx.fillStyle = grad;
-            mctx.fillRect(-300, -300, 600, 600);
-            mctx.restore();
-
             baseCtx.save();
-            // Natural 78% portrait blend over crisp HD base preserves realistic skin & beard texture
+            // Natural 0.78 blend over crisp HD base keeps skin texture seamless with neck & ears
             baseCtx.globalAlpha = 0.78;
             baseCtx.imageSmoothingEnabled = true;
             baseCtx.imageSmoothingQuality = 'high';
-            baseCtx.drawImage(maskedCanvas, 0, 0, 512, 512, box.x, box.y, box.size, box.size);
+            baseCtx.drawImage(restoredCanvas, 0, 0, 512, 512, box.x, box.y, box.size, box.size);
             baseCtx.restore();
           }
         } finally {
           disposeCanvas(restoredCanvas);
-          disposeCanvas(maskedCanvas);
         }
       }
 
@@ -841,48 +863,29 @@ export class ClarixAIEngine {
 
       this.activeProvider = workerRes.provider || 'wasm';
 
-      // Composite restored 512x512 face(s) seamlessly onto baseCanvas with portrait-oval feathering
+      // Composite restored 512x512 face(s) seamlessly onto baseCanvas with wide cubic feathering
       const baseCtx = baseCanvas.getContext('2d');
       const restoredCanvas = document.createElement('canvas');
       restoredCanvas.width = 512;
       restoredCanvas.height = 512;
       const restoredCtx = restoredCanvas.getContext('2d');
 
-      const maskedCanvas = document.createElement('canvas');
-      maskedCanvas.width = 512;
-      maskedCanvas.height = 512;
-      const mctx = maskedCanvas.getContext('2d');
-
       try {
         for (let idx = 0; idx < workerRes.restoredBuffers.length; idx++) {
           const box = centeredBoxes[idx];
           const rgba = new Uint8ClampedArray(workerRes.restoredBuffers[idx]);
+          applyWideFeatheredAlpha(rgba, 512);
           restoredCtx.putImageData(new ImageData(rgba, 512, 512), 0, 0);
 
-          mctx.globalCompositeOperation = 'source-over';
-          mctx.clearRect(0, 0, 512, 512);
-          mctx.drawImage(restoredCanvas, 0, 0);
-          mctx.globalCompositeOperation = 'destination-in';
-          mctx.save();
-          mctx.translate(256, 256);
-          mctx.scale(0.88, 1.0);
-          const grad = mctx.createRadialGradient(0, 0, 145, 0, 0, 248);
-          grad.addColorStop(0, 'rgba(0,0,0,1)');
-          grad.addColorStop(0.68, 'rgba(0,0,0,0.95)');
-          grad.addColorStop(1, 'rgba(0,0,0,0)');
-          mctx.fillStyle = grad;
-          mctx.fillRect(-300, -300, 600, 600);
-          mctx.restore();
-
           baseCtx.save();
+          baseCtx.globalAlpha = 0.78;
           baseCtx.imageSmoothingEnabled = true;
           baseCtx.imageSmoothingQuality = 'high';
-          baseCtx.drawImage(maskedCanvas, 0, 0, 512, 512, box.x, box.y, box.size, box.size);
+          baseCtx.drawImage(restoredCanvas, 0, 0, 512, 512, box.x, box.y, box.size, box.size);
           baseCtx.restore();
         }
       } finally {
         disposeCanvas(restoredCanvas);
-        disposeCanvas(maskedCanvas);
       }
 
       onProgress?.({

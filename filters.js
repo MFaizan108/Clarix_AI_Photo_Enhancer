@@ -461,7 +461,8 @@ const CLARITY_FRAG_SHADER = `
     if (box.z <= 0.0001 || box.w <= 0.0001) return 0.0;
     vec2 d = (uv - box.xy) / box.zw;
     float r = length(d);
-    return 1.0 - smoothstep(0.68, 1.05, r);
+    // Wide, gentle feather so jawline shadow, neck & shirt collar transition smoothly with zero blurry ring
+    return 1.0 - smoothstep(0.42, 1.20, r);
   }
 
   vec3 compressHighlights(vec3 c) {
@@ -526,8 +527,8 @@ const CLARITY_FRAG_SHADER = `
       texture2D(uTex, clamp(vUv + vec2( r3d.x,  r3d.y), 0.0, 1.0)).rgb
     ) / 10.0;
 
-    // Attenuate sharpening inside restored face region, apply full crisp clarity to clothing/objects
-    float nonFaceGain = mix(1.0, 0.14, fMask);
+    // Gentle clarity floor (0.38) inside inner face with smooth feather so neck, jaw & collar stay crisp
+    float nonFaceGain = mix(1.0, 0.38, fMask);
     float hiDamp = 1.0 - smoothstep(0.76, 0.96, cLuma);
 
     vec3 fineDetail = clamp(center - fineBlur, vec3(-0.14), vec3(0.14));
@@ -625,10 +626,11 @@ function computeDarkSelfieLift(canvas, faceBoxes = []) {
 
 function packFaceUniform(box, width, height) {
   if (!box || width <= 0 || height <= 0) return [0, 0, 0, 0];
+  // Inner face core inside the wider 1.75x head+neck crop so neck & shirt collar keep full clarity
   const cx = (box.x + box.size * 0.5) / width;
-  const cy = (box.y + box.size * 0.5) / height;
-  const rx = (box.size * 0.42) / width;
-  const ry = (box.size * 0.48) / height;
+  const cy = (box.y + box.size * 0.43) / height;
+  const rx = (box.size * 0.27) / width;
+  const ry = (box.size * 0.30) / height;
   return [cx, cy, rx, ry];
 }
 
@@ -722,9 +724,9 @@ function runClarityCanvas2DFallback(sourceCanvas, faceBoxes, autoLift) {
 
   const packedFaces = faceBoxes.slice(0, 3).map((b) => ({
     cx: b.x + b.size * 0.5,
-    cy: b.y + b.size * 0.5,
-    rx: Math.max(1, b.size * 0.42),
-    ry: Math.max(1, b.size * 0.48)
+    cy: b.y + b.size * 0.43,
+    rx: Math.max(1, b.size * 0.27),
+    ry: Math.max(1, b.size * 0.30)
   }));
 
   const gammaExp = 1.0 - autoLift * 0.34;
@@ -748,8 +750,8 @@ function runClarityCanvas2DFallback(sourceCanvas, faceBoxes, autoLift) {
         const dx = (x - fb.cx) / fb.rx;
         const dy = (y - fb.cy) / fb.ry;
         const dist = Math.hypot(dx, dy);
-        if (dist < 1.05) {
-          const m = dist <= 0.68 ? 1 : (1.05 - dist) / 0.37;
+        if (dist < 1.20) {
+          const m = dist <= 0.42 ? 1 : (1.20 - dist) / 0.78;
           if (m > fMask) fMask = m;
         }
       }
@@ -784,7 +786,7 @@ function runClarityCanvas2DFallback(sourceCanvas, faceBoxes, autoLift) {
       const midG = (src[iL3 + 1] + src[iR3 + 1] + src[iT3 + 1] + src[iB3 + 1]) / 1020;
       const midB = (src[iL3 + 2] + src[iR3 + 2] + src[iT3 + 2] + src[iB3 + 2]) / 1020;
 
-      const nonFaceGain = 1.0 - fMask * 0.86;
+      const nonFaceGain = 1.0 - fMask * 0.62;
       const hiDamp = Math.max(0, Math.min(1, 1 - (cLuma - 0.76) / 0.2));
       const fineAmt = 1.05 * edgeMask * nonFaceGain;
       const midAmt = 0.50 * (0.3 + 0.7 * edgeMask) * nonFaceGain;
