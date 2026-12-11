@@ -372,7 +372,16 @@ function boxBlurRGBA(srcData, width, height, radius = 2) {
  * Worker handler: Tiled Real-ESRGAN General x4v3 inference.
  */
 async function handleUpscale(msg, signal) {
-  const { jobId, width: inW, height: inH, targetScale, mobile, rgbaBuffer, progressScale = 1.0 } = msg;
+  const {
+    jobId,
+    width: inW,
+    height: inH,
+    targetScale,
+    mobile,
+    rgbaBuffer,
+    progressScale = 1.0,
+    tileSizeOverride = null
+  } = msg;
   const srcData = new Uint8ClampedArray(rgbaBuffer);
 
   const { session, provider } = await getSession('upscale', jobId, signal, {
@@ -385,8 +394,8 @@ async function handleUpscale(msg, signal) {
   const outputName = session.outputNames[0];
   const modelScale = 4;
 
-  // WASM-optimized adaptive tile sizing: 384px desktop, 256px mobile, 12px overlap
-  const baseTileSize = mobile ? 256 : 384;
+  // Fast adaptive tile sizing: 512px desktop / 384px mobile (single-tile for Smart HD 512px inputs!)
+  const baseTileSize = tileSizeOverride || (mobile ? 384 : 512);
   const overlap = 12;
   const step = Math.max(64, baseTileSize - overlap * 2);
 

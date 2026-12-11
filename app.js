@@ -408,6 +408,7 @@ async function runEnhancement() {
     let resultCanvas = null;
     let safetyInfo = null;
     let faceRestored = false;
+    let wasBrightened = false;
 
     if (state.mode === 'color') {
       updateProgressUI({
@@ -439,6 +440,7 @@ async function runEnhancement() {
       resultCanvas = res.canvas;
       safetyInfo = res.safetyInfo;
       faceRestored = Boolean(res.faceRestored);
+      wasBrightened = Boolean(res.wasBrightened);
     } else if (state.mode === 'upscale') {
       const res = await engine.runUpscale(state.originalCanvas, {
         targetScale: state.scale,
@@ -493,10 +495,10 @@ async function runEnhancement() {
     dom.downloadBtn.classList.add('is-ready-highlight');
 
     const modeBadge = faceRestored
-      ? 'HD + Portrait Restored'
+      ? (wasBrightened ? 'HD + Portrait & Light Boost' : 'HD + Portrait Restored')
       : state.mode === 'color'
         ? 'Color & Light Fixed'
-        : 'HD Clarity';
+        : (wasBrightened ? 'HD Clarity & Light Boost' : 'HD Clarity');
     dom.timingText.textContent = `${modeBadge} in ${elapsedSec}s`;
     dom.timingBadge.classList.remove('hidden');
 

@@ -5,6 +5,8 @@
  * using zero-copy Transferable ArrayBuffers.
  */
 
+import { applySmartFrameClarityAndTone } from './filters.js';
+
 const MODEL_CACHE_NAME = 'clarix-onnx-models-v1';
 
 export const MODEL_REGISTRY = {
@@ -512,11 +514,14 @@ export class ClarixAIEngine {
   }
 
   /**
-   * Mode 1: HD Upscale & Unblur (Real-ESRGAN General x4v3) via zero-copy Web Worker.
+   * Mode 2: Ultra 4x / 2x Upscale via zero-copy Web Worker.
    */
-  async runUpscale(sourceCanvas, { targetScale = 2, onProgress, signal, progressScale = 1.0 } = {}) {
+  async runUpscale(
+    sourceCanvas,
+    { targetScale = 4, onProgress, signal, progressScale = 1.0, maxSideOverride = null, tileSizeOverride = null } = {}
+  ) {
     const mobile = isMobileOrLowMemory();
-    const safe = prepareSafeInputCanvas(sourceCanvas, mobile ? 768 : 1024);
+    const safe = prepareSafeInputCanvas(sourceCanvas, maxSideOverride || (mobile ? 768 : 1024));
 
     try {
       const inW = safe.safeWidth;
@@ -533,6 +538,7 @@ export class ClarixAIEngine {
           targetScale,
           mobile,
           progressScale,
+          tileSizeOverride,
           rgbaBuffer: rgbaCopy.buffer
         },
         [rgbaCopy.buffer],
@@ -586,13 +592,18 @@ export class ClarixAIEngine {
   }
 
   /**
-   * Default Auto Mode: Smart HD & Face Restore.
-   * Combines a crisp 2x HD clarity/upscale pass with automatic portrait face restoration
-   * whenever a face is confidently detected in the photo.
+   * Default Auto Mode: Smart HD & Face Restore (Fast ~8-15s on CPU).
+   * 1) Caps internal super-resolution input to max 512px (single 512px tile desktop / 384px mobile)
+   *    and produces full crisp HD output directly (never wastes time doing 4x then shrinking to 2x).
+   * 2) Automatically restores portrait face(s) when confidently detected.
+   * 3) Applies full-frame multi-scale Sobel edge-aware clarity & micro-contrast across clothing,
+   *    ties, hair & mid-ground objects (protecting smooth backgrounds & restored faces), plus
+   *    automatic low-light / dark selfie tone recovery when luminance < 0.42.
    */
   async runSmartEnhance(sourceCanvas, { enhanceFaces = true, onProgress, signal } = {}) {
     const mobile = isMobileOrLowMemory();
-    const safe = prepareSafeInputCanvas(sourceCanvas, mobile ? 768 : 1024);
+    const smartMaxInput = 512;
+    const safe = prepareSafeInputCanvas(sourceCanvas, smartMaxInput);
 
     try {
       // Detect if the photo contains a portrait face before choosing single-pass vs dual-pass progress
@@ -601,22 +612,115 @@ export class ClarixAIEngine {
         : [];
       const shouldRestoreFace = enhanceFaces && detectedBoxes.length > 0;
 
-      // Step 1: Crisp 2x HD clarity & upscale pass
+      // Step 1: Fast single-pass HD super-resolution (512px max input -> up to 2048px crisp HD directly!)
       const hdRes = await this.runUpscale(safe.canvas, {
-        targetScale: 2,
+        targetScale: 4,
+        maxSideOverride: smartMaxInput,
+        tileSizeOverride: mobile ? 384 : 512,
         signal,
-        progressScale: shouldRestoreFace ? 0.52 : 1.0,
+        progressScale: shouldRestoreFace ? 0.50 : 0.90,
         onProgress
       });
 
       const baseCanvas = hdRes.canvas;
-      if (!shouldRestoreFace) {
-        return {
-          canvas: baseCanvas,
-          faceRestored: false,
-          provider: hdRes.provider,
-          safetyInfo: safe
-        };
+      let restoredFaceBoxes = [];
+
+      if (shouldRestoreFace) {
+        if (signal?.aborted) {
+          disposeCanvas(baseCanvas);
+          throw new DOMException('Cancelled', 'AbortError');
+        }
+
+        // Step 2: Scale detected face box(es) cleanly to the HD canvas & restore facial clarity
+        const scaleX = baseCanvas.width / safe.safeWidth;
+        const scaleY = baseCanvas.height / safe.safeHeight;
+        const scaledBoxes = detectedBoxes.map((b) => ({
+          x: Math.round(b.x * scaleX),
+          y: Math.round(b.y * scaleY),
+          size: Math.round(b.size * Math.max(scaleX, scaleY))
+        }));
+
+        const cropCanvas = document.createElement('canvas');
+        cropCanvas.width = 512;
+        cropCanvas.height = 512;
+        const cropCtx = cropCanvas.getContext('2d', { willReadFrequently: true });
+
+        const centeredBoxes = [];
+        const cropBuffers = [];
+
+        try {
+          for (const box of scaledBoxes) {
+            const size = Math.max(64, Math.min(box.size, Math.max(baseCanvas.width, baseCanvas.height)));
+            const centeredBox = { x: box.x, y: box.y, size };
+            centeredBoxes.push(centeredBox);
+
+            drawCenteredSquareCrop(baseCanvas, centeredBox, cropCtx, 512);
+            const cropImgData = cropCtx.getImageData(0, 0, 512, 512);
+            const copy = new Uint8ClampedArray(cropImgData.data);
+            cropBuffers.push(copy.buffer);
+          }
+        } finally {
+          disposeCanvas(cropCanvas);
+        }
+
+        const workerRes = await this.runWorkerTask(
+          {
+            type: 'faceRestore',
+            crops: cropBuffers,
+            progressBase: 50,
+            progressSpan: 34
+          },
+          cropBuffers,
+          { onProgress, signal }
+        );
+
+        this.activeProvider = workerRes.provider || this.activeProvider;
+        restoredFaceBoxes = centeredBoxes;
+
+        const baseCtx = baseCanvas.getContext('2d');
+        const restoredCanvas = document.createElement('canvas');
+        restoredCanvas.width = 512;
+        restoredCanvas.height = 512;
+        const restoredCtx = restoredCanvas.getContext('2d');
+
+        const maskedCanvas = document.createElement('canvas');
+        maskedCanvas.width = 512;
+        maskedCanvas.height = 512;
+        const mctx = maskedCanvas.getContext('2d');
+
+        try {
+          for (let idx = 0; idx < workerRes.restoredBuffers.length; idx++) {
+            const box = centeredBoxes[idx];
+            const rgba = new Uint8ClampedArray(workerRes.restoredBuffers[idx]);
+            restoredCtx.putImageData(new ImageData(rgba, 512, 512), 0, 0);
+
+            mctx.globalCompositeOperation = 'source-over';
+            mctx.clearRect(0, 0, 512, 512);
+            mctx.drawImage(restoredCanvas, 0, 0);
+            mctx.globalCompositeOperation = 'destination-in';
+            mctx.save();
+            mctx.translate(256, 256);
+            mctx.scale(0.88, 1.0);
+            const grad = mctx.createRadialGradient(0, 0, 145, 0, 0, 248);
+            grad.addColorStop(0, 'rgba(0,0,0,1)');
+            grad.addColorStop(0.68, 'rgba(0,0,0,0.94)');
+            grad.addColorStop(1, 'rgba(0,0,0,0)');
+            mctx.fillStyle = grad;
+            mctx.fillRect(-300, -300, 600, 600);
+            mctx.restore();
+
+            baseCtx.save();
+            // Natural 78% portrait blend over crisp HD base preserves realistic skin & beard texture
+            baseCtx.globalAlpha = 0.78;
+            baseCtx.imageSmoothingEnabled = true;
+            baseCtx.imageSmoothingQuality = 'high';
+            baseCtx.drawImage(maskedCanvas, 0, 0, 512, 512, box.x, box.y, box.size, box.size);
+            baseCtx.restore();
+          }
+        } finally {
+          disposeCanvas(restoredCanvas);
+          disposeCanvas(maskedCanvas);
+        }
       }
 
       if (signal?.aborted) {
@@ -624,117 +728,43 @@ export class ClarixAIEngine {
         throw new DOMException('Cancelled', 'AbortError');
       }
 
-      // Step 2: Scale detected face box(es) cleanly to the 2x HD canvas & restore facial clarity
-      const scaleX = baseCanvas.width / safe.safeWidth;
-      const scaleY = baseCanvas.height / safe.safeHeight;
-      const scaledBoxes = detectedBoxes.map((b) => ({
-        x: Math.round(b.x * scaleX),
-        y: Math.round(b.y * scaleY),
-        size: Math.round(b.size * Math.max(scaleX, scaleY))
-      }));
-
-      const cropCanvas = document.createElement('canvas');
-      cropCanvas.width = 512;
-      cropCanvas.height = 512;
-      const cropCtx = cropCanvas.getContext('2d', { willReadFrequently: true });
-
-      const centeredBoxes = [];
-      const cropBuffers = [];
-
-      try {
-        for (const box of scaledBoxes) {
-          const size = Math.max(64, Math.min(box.size, Math.max(baseCanvas.width, baseCanvas.height)));
-          const centeredBox = { x: box.x, y: box.y, size };
-          centeredBoxes.push(centeredBox);
-
-          drawCenteredSquareCrop(baseCanvas, centeredBox, cropCtx, 512);
-          const cropImgData = cropCtx.getImageData(0, 0, 512, 512);
-          const copy = new Uint8ClampedArray(cropImgData.data);
-          cropBuffers.push(copy.buffer);
-        }
-      } finally {
-        disposeCanvas(cropCanvas);
-      }
-
-      const workerRes = await this.runWorkerTask(
-        {
-          type: 'faceRestore',
-          crops: cropBuffers,
-          progressBase: 52,
-          progressSpan: 32
-        },
-        cropBuffers,
-        { onProgress, signal }
-      );
-
-      this.activeProvider = workerRes.provider || this.activeProvider;
-
+      // Step 3: Full-frame multi-scale edge-aware clarity (clothing, edges, mid-ground) + auto dark-selfie recovery
       onProgress?.({
         stage: 'finalize',
-        percent: 96,
+        percent: 94,
         title: 'Finalizing HD Photo...',
-        subtitle: 'Blending natural portrait detail & HD clarity',
+        subtitle: 'Sharpening full-frame details and balancing lighting',
         extra: 'Almost done'
       });
 
-      const baseCtx = baseCanvas.getContext('2d');
-      const restoredCanvas = document.createElement('canvas');
-      restoredCanvas.width = 512;
-      restoredCanvas.height = 512;
-      const restoredCtx = restoredCanvas.getContext('2d');
+      const polished = applySmartFrameClarityAndTone(baseCanvas, {
+        faceBoxes: restoredFaceBoxes
+      });
+      disposeCanvas(baseCanvas);
 
-      const maskedCanvas = document.createElement('canvas');
-      maskedCanvas.width = 512;
-      maskedCanvas.height = 512;
-      const mctx = maskedCanvas.getContext('2d');
-
-      try {
-        for (let idx = 0; idx < workerRes.restoredBuffers.length; idx++) {
-          const box = centeredBoxes[idx];
-          const rgba = new Uint8ClampedArray(workerRes.restoredBuffers[idx]);
-          restoredCtx.putImageData(new ImageData(rgba, 512, 512), 0, 0);
-
-          mctx.globalCompositeOperation = 'source-over';
-          mctx.clearRect(0, 0, 512, 512);
-          mctx.drawImage(restoredCanvas, 0, 0);
-          mctx.globalCompositeOperation = 'destination-in';
-          mctx.save();
-          mctx.translate(256, 256);
-          mctx.scale(0.88, 1.0);
-          const grad = mctx.createRadialGradient(0, 0, 145, 0, 0, 248);
-          grad.addColorStop(0, 'rgba(0,0,0,1)');
-          grad.addColorStop(0.68, 'rgba(0,0,0,0.94)');
-          grad.addColorStop(1, 'rgba(0,0,0,0)');
-          mctx.fillStyle = grad;
-          mctx.fillRect(-300, -300, 600, 600);
-          mctx.restore();
-
-          baseCtx.save();
-          // Natural 78% portrait blend over crisp 2x HD base preserves realistic skin & beard texture
-          baseCtx.globalAlpha = 0.78;
-          baseCtx.imageSmoothingEnabled = true;
-          baseCtx.imageSmoothingQuality = 'high';
-          baseCtx.drawImage(maskedCanvas, 0, 0, 512, 512, box.x, box.y, box.size, box.size);
-          baseCtx.restore();
-        }
-      } finally {
-        disposeCanvas(restoredCanvas);
-        disposeCanvas(maskedCanvas);
-      }
+      const finalCanvas = polished.canvas;
 
       onProgress?.({
         stage: 'done',
         percent: 100,
         title: 'Finalizing HD Photo...',
-        subtitle: `${baseCanvas.width}×${baseCanvas.height}px portrait ready`,
+        subtitle: `${finalCanvas.width}×${finalCanvas.height}px ready`,
         extra: 'Complete'
       });
 
+      // Only report optimization downscale if final output is smaller than original photo
+      const finalSmallerThanOriginal =
+        finalCanvas.width < sourceCanvas.width || finalCanvas.height < sourceCanvas.height;
+
       return {
-        canvas: baseCanvas,
-        faceRestored: true,
+        canvas: finalCanvas,
+        faceRestored: shouldRestoreFace,
+        wasBrightened: polished.wasBrightened,
         provider: this.activeProvider,
-        safetyInfo: safe
+        safetyInfo: {
+          ...safe,
+          wasDownscaled: finalSmallerThanOriginal
+        }
       };
     } finally {
       if (safe.ownsCanvas) {
