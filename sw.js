@@ -1,10 +1,11 @@
-const SHELL_CACHE = 'clarix-shell-v2';
+const SHELL_CACHE = 'clarix-shell-v3';
 const SHELL_ASSETS = [
   './',
   './index.html',
   './style.css',
   './app.js',
   './ai-engine.js',
+  './ai-worker.js',
   './filters.js',
   './samples.js',
   './manifest.json',
