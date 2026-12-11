@@ -1,7 +1,7 @@
 {
   "name": "Clarix - AI Photo Enhancer",
   "short_name": "Clarix AI",
-  "description": "100% private, on-device AI photo upscaler, face restorer, and color enhancer powered by WebGPU and ONNX Runtime Web.",
+  "description": "100% private, instant on-device AI photo enhancer for crystal-clear HD portraits, 4x upscaling, and natural color balance.",
   "start_url": "./index.html",
   "scope": "./",
   "display": "standalone",

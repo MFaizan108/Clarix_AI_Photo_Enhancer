@@ -1,7 +1,8 @@
 /**
  * Clarix — AI Photo Enhancer | Main Application Controller
- * Manages Studio UI, upload/samples, ONNX AI enhancement modes, real-time strength blending,
- * interactive Before/After split slider with zoom & pan, PWA installation, and HD Export/Share.
+ * Auto-enhances photos immediately upon upload or sample selection using Smart HD & Face Restore,
+ * provides interactive Before/After split comparison with zoom & pan, real-time strength blending,
+ * Ultra 4x Upscale, Color & Light Fix, and 1-click HD export/share.
  */
 
 import {
@@ -16,8 +17,6 @@ import { getBuiltInSamples } from './samples.js';
 // DOM References
 // ============================================================================
 const dom = {
-  runtimeBadge: document.getElementById('runtimeBadge'),
-  runtimeLabel: document.getElementById('runtimeLabel'),
   installPwaBtn: document.getElementById('installPwaBtn'),
 
   uploadSection: document.getElementById('uploadSection'),
@@ -65,11 +64,11 @@ const dom = {
   timingText: document.getElementById('timingText'),
 
   modeTabs: Array.from(document.querySelectorAll('.mode-tab')),
+  smartOptions: document.getElementById('smartOptions'),
   upscaleOptions: document.getElementById('upscaleOptions'),
-  faceOptions: document.getElementById('faceOptions'),
   colorOptions: document.getElementById('colorOptions'),
+  smartFaceToggle: document.getElementById('smartFaceToggle'),
   scaleButtons: Array.from(document.querySelectorAll('[data-scale]')),
-  faceUpscaleBg: document.getElementById('faceUpscaleBg'),
   presetChips: Array.from(document.querySelectorAll('[data-preset]')),
 
   strengthSlider: document.getElementById('strengthSlider'),
@@ -77,6 +76,7 @@ const dom = {
   enhanceBtn: document.getElementById('enhanceBtn'),
   enhanceBtnText: document.getElementById('enhanceBtnText'),
 
+  exportCard: document.getElementById('exportCard'),
   exportDimTag: document.getElementById('exportDimTag'),
   formatButtons: Array.from(document.querySelectorAll('[data-format]')),
   downloadBtn: document.getElementById('downloadBtn'),
@@ -97,15 +97,15 @@ const engine = new ClarixAIEngine();
 const state = {
   fileName: 'photo.jpg',
   originalCanvas: null,      // Original loaded photo canvas
-  rawEnhancedCanvas: null,   // Full 100% enhanced canvas from AI / WebGL
+  rawEnhancedCanvas: null,   // Full 100% enhanced canvas
   hasEnhanced: false,
   isProcessing: false,
   abortController: null,
 
-  mode: 'upscale',           // 'upscale' | 'face' | 'color'
-  scale: 2,                  // 2 | 4 (2x HD default for fast WASM speed)
+  mode: 'smart',             // 'smart' | 'upscale' | 'color'
+  scale: 4,                  // 2 | 4 (for Ultra 4x Upscale tab)
   colorPreset: 'studio',     // 'studio' | 'vivid' | 'denoise' | 'crisp'
-  strength: 100,             // 0..100 (75% default when Face Enhance is active)
+  strength: 100,             // 0..100
   exportFormat: 'png',       // 'png' | 'jpeg'
 
   splitPercent: 50,          // 0..100
@@ -120,7 +120,7 @@ const state = {
 // ============================================================================
 // Utilities & Toasts
 // ============================================================================
-function showToast(message, type = 'info', durationMs = 3800) {
+function showToast(message, type = 'info', durationMs = 3600) {
   const el = document.createElement('div');
   el.className = `toast toast-${type}`;
   el.textContent = message;
@@ -157,19 +157,11 @@ async function boot() {
   bindEvents();
   updateEnhanceButtonLabel();
 
-  const caps = await engine.init();
-  if (caps.webgpu) {
-    dom.runtimeBadge.classList.add('is-webgpu');
-    dom.runtimeLabel.textContent = 'WebGPU Active';
-  } else {
-    dom.runtimeBadge.classList.add('is-wasm');
-    dom.runtimeLabel.textContent = 'WASM CPU Mode';
-  }
+  await engine.init();
 
-  // Update Share button label if native file sharing isn't supported (desktop fallback -> Copy)
   if (!navigator.share) {
     dom.shareBtnText.textContent = 'Copy';
-    dom.shareBtn.title = 'Copy HD image to clipboard';
+    dom.shareBtn.title = 'Copy HD photo to clipboard';
   }
 
   await refreshCacheStatus();
@@ -196,7 +188,7 @@ function setupPwaInstall() {
     const { outcome } = await state.deferredInstallPrompt.userChoice;
     if (outcome === 'accepted') {
       dom.installPwaBtn.classList.add('hidden');
-      showToast('Clarix installed to your device!', 'success');
+      showToast('Clarix installed on your device!', 'success');
     }
     state.deferredInstallPrompt = null;
   });
@@ -212,12 +204,7 @@ function initBuiltInSamples() {
       const key = card.dataset.sample;
       const sample = samples[key];
       if (!sample) return;
-      loadCanvasIntoStudio(sample.canvas, sample.name);
-      // Suggest ideal mode for the chosen sample while keeping everything editable
-      if (key === 'city') {
-        selectMode('upscale');
-      }
-      showToast(`Loaded sample "${sample.name}" — tap Enhance to see the AI magic!`, 'info');
+      loadCanvasIntoStudio(sample.canvas, sample.name, { autoEnhance: true });
     });
   });
 }
@@ -226,18 +213,17 @@ async function refreshCacheStatus() {
   const summary = await getModelCacheSummary();
   if (summary.count > 0) {
     dom.cacheDot.classList.add('has-cache');
-    const namesText = summary.names.length ? summary.names.join(' + ') : `${summary.count} model(s)`;
-    dom.cacheStatusText.textContent = `Cached offline: ${namesText} (${summary.totalMB.toFixed(1)} MB)`;
+    dom.cacheStatusText.textContent = 'AI Studio saved on-device for instant use';
     dom.clearCacheBtn.classList.remove('hidden');
   } else {
     dom.cacheDot.classList.remove('has-cache');
-    dom.cacheStatusText.textContent = 'No AI models cached yet (downloads on first run)';
+    dom.cacheStatusText.textContent = '100% private on-device AI Studio ready';
     dom.clearCacheBtn.classList.add('hidden');
   }
 }
 
 // ============================================================================
-// Image Loading
+// Image Loading & Automatic Enhancement Trigger
 // ============================================================================
 async function handleFileSelection(file) {
   if (!file) return;
@@ -252,7 +238,6 @@ async function handleFileSelection(file) {
     const canvas = document.createElement('canvas');
 
     if (typeof createImageBitmap === 'function') {
-      // createImageBitmap automatically respects EXIF orientation on mobile cameras
       const bitmap = await createImageBitmap(file);
       sourceWidth = bitmap.width;
       sourceHeight = bitmap.height;
@@ -279,14 +264,14 @@ async function handleFileSelection(file) {
       }
     }
 
-    loadCanvasIntoStudio(canvas, file.name);
+    loadCanvasIntoStudio(canvas, file.name, { autoEnhance: true });
   } catch (err) {
     console.error(err);
-    showToast('Could not read that image file. Try another JPG, PNG, or WebP.', 'error');
+    showToast('Could not read that photo. Please try another JPG, PNG, or WebP image.', 'error');
   }
 }
 
-function loadCanvasIntoStudio(sourceCanvas, fileName) {
+function loadCanvasIntoStudio(sourceCanvas, fileName, { autoEnhance = true } = {}) {
   if (state.isProcessing) cancelEnhancement();
 
   disposeOffscreen(state.originalCanvas);
@@ -302,7 +287,7 @@ function loadCanvasIntoStudio(sourceCanvas, fileName) {
   state.hasEnhanced = false;
   state.fileName = fileName;
 
-  // Initialize both preview canvases to the original image until enhanced
+  // Prepare canvases at original resolution while loading overlay runs
   dom.beforeCanvas.width = origCopy.width;
   dom.beforeCanvas.height = origCopy.height;
   dom.beforeCanvas.getContext('2d').drawImage(origCopy, 0, 0);
@@ -314,10 +299,13 @@ function loadCanvasIntoStudio(sourceCanvas, fileName) {
   dom.fileNameLabel.textContent = fileName;
   dom.resolutionLabel.textContent = `${origCopy.width} × ${origCopy.height}`;
   dom.beforeDimBadge.textContent = `${origCopy.width}×${origCopy.height}`;
-  dom.afterDimBadge.textContent = 'Ready';
-  dom.afterLabelText.textContent = 'Preview';
-  dom.exportDimTag.textContent = 'Ready after enhance';
+  dom.afterDimBadge.textContent = 'Enhancing…';
+  dom.afterLabelText.textContent = 'After HD';
+
+  dom.exportDimTag.textContent = 'Enhancing…';
   dom.exportDimTag.className = 'card-tag muted';
+  dom.exportCard.classList.remove('is-ready');
+  dom.downloadBtn.classList.remove('is-ready-highlight');
 
   dom.safetyNotice.classList.add('hidden');
   dom.timingBadge.classList.add('hidden');
@@ -325,12 +313,22 @@ function loadCanvasIntoStudio(sourceCanvas, fileName) {
   dom.shareBtn.disabled = true;
   dom.holdOriginalBtn.disabled = true;
 
-  // Switch views
+  // Always default to Smart HD & Face Restore on fresh upload
+  selectMode('smart');
+
+  // Switch immediately to Studio view
   dom.uploadSection.classList.add('hidden');
   dom.studioSection.classList.remove('hidden');
 
   resetView();
   setSplitPercent(50);
+
+  // Immediately begin automatic 1-step enhancement with zero extra clicks required
+  if (autoEnhance) {
+    requestAnimationFrame(() => {
+      runEnhancement();
+    });
+  }
 }
 
 // ============================================================================
@@ -351,27 +349,25 @@ function selectMode(mode) {
     tab.setAttribute('aria-selected', String(active));
   });
 
+  dom.smartOptions.classList.toggle('hidden', mode !== 'smart');
   dom.upscaleOptions.classList.toggle('hidden', mode !== 'upscale');
-  dom.faceOptions.classList.toggle('hidden', mode !== 'face');
   dom.colorOptions.classList.toggle('hidden', mode !== 'color');
 
-  // Default Face Enhance strength to 75% for natural pores/beard texture without waxy look
-  setStrength(mode === 'face' ? 75 : 100);
   updateEnhanceButtonLabel();
 }
 
 function updateEnhanceButtonLabel() {
-  if (state.mode === 'upscale') {
-    dom.enhanceBtnText.textContent = `Enhance ${state.scale}× HD`;
-  } else if (state.mode === 'face') {
-    dom.enhanceBtnText.textContent = 'Restore Face & Portrait';
+  if (state.mode === 'smart') {
+    dom.enhanceBtnText.textContent = state.hasEnhanced ? 'Re-run Smart HD' : 'Enhance Smart HD';
+  } else if (state.mode === 'upscale') {
+    dom.enhanceBtnText.textContent = `Apply ${state.scale}× Ultra Upscale`;
   } else {
     const presetLabel = COLOR_PRESETS[state.colorPreset]?.label || 'Auto Studio';
-    dom.enhanceBtnText.textContent = `Apply ${presetLabel} (<1s)`;
+    dom.enhanceBtnText.textContent = `Apply ${presetLabel}`;
   }
 }
 
-function updateProgressUI({ percent = 0, title = 'Enhancing…', subtitle = '', extra = '' }) {
+function updateProgressUI({ percent = 0, title = 'Preparing AI Studio...', subtitle = '', extra = '' }) {
   const clamped = clamp(Math.round(percent), 0, 100);
   dom.progressTitle.textContent = title;
   dom.progressSubtitle.textContent = subtitle;
@@ -399,26 +395,50 @@ async function runEnhancement() {
   dom.progressOverlay.classList.remove('hidden');
   dom.safetyNotice.classList.add('hidden');
 
+  updateProgressUI({
+    percent: 4,
+    title: 'Preparing AI Studio...',
+    subtitle: 'Enhancing your photo privately on-device',
+    extra: '100% Private'
+  });
+
   const t0 = performance.now();
 
   try {
     let resultCanvas = null;
-    let engineLabel = '';
     let safetyInfo = null;
+    let faceRestored = false;
 
     if (state.mode === 'color') {
       updateProgressUI({
-        percent: 40,
-        title: 'Applying Instant Studio Color…',
-        subtitle: 'Running GPU bilateral denoise, auto balance & sharpen',
-        extra: 'WebGL Offline'
+        percent: 45,
+        title: 'Sharpening & Enhancing Details...',
+        subtitle: 'Balancing brightness, contrast, and natural colors',
+        extra: 'Instant Fix'
       });
       await new Promise((r) => requestAnimationFrame(r));
 
-      const res = runInstantColorEnhance(state.originalCanvas, state.colorPreset);
+      // Apply Color & Light Fix on top of existing HD canvas if already upscaled, else original
+      const inputCanvas = state.hasEnhanced && state.rawEnhancedCanvas
+        ? state.rawEnhancedCanvas
+        : state.originalCanvas;
+      const res = runInstantColorEnhance(inputCanvas, state.colorPreset);
       resultCanvas = res.canvas;
-      engineLabel = res.engine;
-      updateProgressUI({ percent: 100, title: 'Done', subtitle: '', extra: engineLabel });
+      updateProgressUI({
+        percent: 100,
+        title: 'Finalizing HD Photo...',
+        subtitle: 'Natural color & light balance ready',
+        extra: 'Complete'
+      });
+    } else if (state.mode === 'smart') {
+      const res = await engine.runSmartEnhance(state.originalCanvas, {
+        enhanceFaces: Boolean(dom.smartFaceToggle?.checked),
+        signal,
+        onProgress: updateProgressUI
+      });
+      resultCanvas = res.canvas;
+      safetyInfo = res.safetyInfo;
+      faceRestored = Boolean(res.faceRestored);
     } else if (state.mode === 'upscale') {
       const res = await engine.runUpscale(state.originalCanvas, {
         targetScale: state.scale,
@@ -426,34 +446,25 @@ async function runEnhancement() {
         onProgress: updateProgressUI
       });
       resultCanvas = res.canvas;
-      engineLabel = res.provider === 'webgpu' ? 'WebGPU' : 'WASM';
       safetyInfo = res.safetyInfo;
-      updateRuntimePill(res.provider);
-    } else if (state.mode === 'face') {
-      const res = await engine.runFaceEnhance(state.originalCanvas, {
-        upscaleBackground: Boolean(dom.faceUpscaleBg?.checked),
-        signal,
-        onProgress: updateProgressUI
-      });
-      resultCanvas = res.canvas;
-      engineLabel = res.provider === 'webgpu' ? 'WebGPU' : 'WASM';
-      safetyInfo = res.safetyInfo;
-      updateRuntimePill(res.provider);
     }
 
     if (!resultCanvas) return;
 
-    const elapsedSec = ((performance.now() - t0) / 1000).toFixed(2);
+    const elapsedSec = ((performance.now() - t0) / 1000).toFixed(1);
 
     // Replace previous enhanced buffer cleanly
     disposeOffscreen(state.rawEnhancedCanvas);
     state.rawEnhancedCanvas = resultCanvas;
     state.hasEnhanced = true;
 
-    // Show safety guard notice if oversized image was auto-downscaled before AI inference
+    // Set balanced default strength (90% when face restored for crisp natural pores, 100% otherwise)
+    setStrength(faceRestored ? 90 : 100);
+
+    // Friendly notice if a very large photo was auto-resized for smooth on-device speed
     if (safetyInfo && safetyInfo.wasDownscaled) {
       dom.safetyNoticeText.textContent =
-        `Memory Guard: Input (${safetyInfo.originalWidth}×${safetyInfo.originalHeight}) was safely resized to ${safetyInfo.safeWidth}×${safetyInfo.safeHeight} before AI inference to protect device RAM.`;
+        `Large photo optimized from ${safetyInfo.originalWidth}×${safetyInfo.originalHeight} to ${safetyInfo.safeWidth}×${safetyInfo.safeHeight} before HD enhancement for fast, smooth processing.`;
       dom.safetyNotice.classList.remove('hidden');
     }
 
@@ -468,33 +479,45 @@ async function runEnhancement() {
     // Render blended After output using current Strength slider
     renderBlendedOutput();
 
-    // Update UI metadata & enable Export/Share
+    // Update UI metadata & prominently highlight Export/Share
     const origW = state.originalCanvas.width;
     const origH = state.originalCanvas.height;
     dom.resolutionLabel.textContent = `${origW}×${origH} → ${resultCanvas.width}×${resultCanvas.height}`;
     dom.beforeDimBadge.textContent = `${origW}×${origH}`;
     dom.afterDimBadge.textContent = `${resultCanvas.width}×${resultCanvas.height}`;
-    dom.afterLabelText.textContent = state.mode === 'color' ? 'After Studio' : 'After HD';
+    dom.afterLabelText.textContent = 'After HD';
 
-    dom.exportDimTag.textContent = `${resultCanvas.width} × ${resultCanvas.height}px`;
+    dom.exportDimTag.textContent = `${resultCanvas.width} × ${resultCanvas.height}px Ready`;
     dom.exportDimTag.className = 'card-tag ready';
-    dom.timingText.textContent = `Enhanced in ${elapsedSec}s • ${engineLabel}`;
+    dom.exportCard.classList.add('is-ready');
+    dom.downloadBtn.classList.add('is-ready-highlight');
+
+    const modeBadge = faceRestored
+      ? 'HD + Portrait Restored'
+      : state.mode === 'color'
+        ? 'Color & Light Fixed'
+        : 'HD Clarity';
+    dom.timingText.textContent = `${modeBadge} in ${elapsedSec}s`;
     dom.timingBadge.classList.remove('hidden');
 
     dom.downloadBtn.disabled = false;
     dom.shareBtn.disabled = false;
     dom.holdOriginalBtn.disabled = false;
+    updateEnhanceButtonLabel();
 
-    // Subtle reveal animation: sweep slider from 30% to 50% if user hasn't moved it
     setSplitPercent(state.splitPercent);
     await refreshCacheStatus();
-    showToast(`Enhanced to ${resultCanvas.width}×${resultCanvas.height} in ${elapsedSec}s (${engineLabel})`, 'success');
+    showToast(`HD photo ready (${resultCanvas.width}×${resultCanvas.height}) — drag the slider to compare!`, 'success');
   } catch (err) {
     if (err?.name === 'AbortError') {
+      dom.afterDimBadge.textContent = 'Paused';
+      dom.exportDimTag.textContent = 'Ready to enhance';
       showToast('Enhancement cancelled.', 'info');
     } else {
       console.error('[Clarix] Enhancement error:', err);
-      showToast(err?.message || 'Enhancement failed. Try Instant Color & Denoise or a smaller photo.', 'error', 5500);
+      dom.afterDimBadge.textContent = 'Try again';
+      dom.exportDimTag.textContent = 'Ready to enhance';
+      showToast(err?.message || 'Unable to enhance this photo right now. Try Color & Light Fix or another image.', 'error', 5000);
     }
   } finally {
     state.isProcessing = false;
@@ -502,17 +525,6 @@ async function runEnhancement() {
     dom.enhanceBtn.disabled = false;
     dom.changePhotoBtn.disabled = false;
     dom.progressOverlay.classList.add('hidden');
-  }
-}
-
-function updateRuntimePill(provider) {
-  dom.runtimeBadge.classList.remove('is-webgpu', 'is-wasm');
-  if (provider === 'webgpu') {
-    dom.runtimeBadge.classList.add('is-webgpu');
-    dom.runtimeLabel.textContent = 'WebGPU Active';
-  } else {
-    dom.runtimeBadge.classList.add('is-wasm');
-    dom.runtimeLabel.textContent = 'WASM CPU Mode';
   }
 }
 
@@ -556,14 +568,10 @@ function setSplitPercent(pct) {
   dom.sliderDivider.setAttribute('aria-valuenow', String(Math.round(state.splitPercent)));
   syncClipPathToDivider();
 
-  // Gently fade labels if the divider overlaps them
   dom.labelBefore.style.opacity = state.splitPercent < 14 ? '0.2' : '1';
   dom.labelAfter.style.opacity = state.splitPercent > 86 ? '0.2' : '1';
 }
 
-/**
- * Aligns `beforeClip` pixel-accurately with `sliderDivider` even when zoomed & panned.
- */
 function syncClipPathToDivider() {
   const vpRect = dom.compareViewport.getBoundingClientRect();
   const tfRect = dom.compareTransform.getBoundingClientRect();
@@ -620,7 +628,6 @@ function setupComparisonInteractions() {
   let panOriginX = 0;
   let panOriginY = 0;
 
-  // Multi-touch pinch zoom state
   const activePointers = new Map();
   let pinchStartDist = 0;
   let pinchStartZoom = 1;
@@ -632,7 +639,6 @@ function setupComparisonInteractions() {
     setSplitPercent(pct);
   };
 
-  // Dragging directly on the divider/handle always controls the split slider
   dom.sliderDivider.addEventListener('pointerdown', (e) => {
     e.stopPropagation();
     draggingSlider = true;
@@ -655,7 +661,6 @@ function setupComparisonInteractions() {
   dom.sliderDivider.addEventListener('pointerup', endSliderDrag);
   dom.sliderDivider.addEventListener('pointercancel', endSliderDrag);
 
-  // Keyboard accessibility for split slider
   dom.sliderDivider.addEventListener('keydown', (e) => {
     const step = e.shiftKey ? 10 : 2;
     if (e.key === 'ArrowLeft') {
@@ -667,7 +672,6 @@ function setupComparisonInteractions() {
     }
   });
 
-  // Viewport pointer handling: pan when zoomed, slide when at 1x, pinch with 2 fingers
   dom.compareViewport.addEventListener('pointerdown', (e) => {
     if (e.target === dom.sliderDivider || dom.progressOverlay.contains(e.target)) return;
     activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
@@ -735,7 +739,6 @@ function setupComparisonInteractions() {
   dom.compareViewport.addEventListener('pointerup', endViewportPointer);
   dom.compareViewport.addEventListener('pointercancel', endViewportPointer);
 
-  // Desktop scroll-wheel zoom
   dom.compareViewport.addEventListener('wheel', (e) => {
     if (!state.originalCanvas) return;
     e.preventDefault();
@@ -743,7 +746,6 @@ function setupComparisonInteractions() {
     setZoom(state.zoom * factor);
   }, { passive: false });
 
-  // Double-click / double-tap toggles 1x <-> 2.5x inspection zoom
   dom.compareViewport.addEventListener('dblclick', (e) => {
     if (e.target === dom.sliderDivider) return;
     setZoom(state.zoom > 1.2 ? 1 : 2.5);
@@ -808,22 +810,20 @@ async function handleShare() {
       return;
     }
 
-    // Desktop fallback: Copy lossless PNG to clipboard if supported
     if (navigator.clipboard && typeof window.ClipboardItem === 'function') {
       const pngBlob = mime === 'image/png'
         ? blob
         : await new Promise((res) => dom.afterCanvas.toBlob(res, 'image/png'));
       await navigator.clipboard.write([new window.ClipboardItem({ 'image/png': pngBlob })]);
-      showToast('HD image copied to clipboard!', 'success');
+      showToast('HD photo copied to clipboard!', 'success');
       return;
     }
 
-    // Final fallback: trigger direct download
     await handleDownload();
   } catch (err) {
     if (err?.name !== 'AbortError') {
       console.error(err);
-      showToast('Share unavailable in this browser — use Download HD Image instead.', 'info');
+      showToast('Share unavailable in this browser — use Download HD instead.', 'info');
     }
   }
 }
@@ -832,7 +832,6 @@ async function handleShare() {
 // Event Binding
 // ============================================================================
 function bindEvents() {
-  // Upload zone click & keyboard
   dom.dropZone.addEventListener('click', () => dom.fileInput.click());
   dom.dropZone.addEventListener('keydown', (e) => {
     if (e.key === 'Enter' || e.key === ' ') {
@@ -847,7 +846,6 @@ function bindEvents() {
     dom.fileInput.value = '';
   });
 
-  // Drag-and-drop on dropZone AND anywhere on window when in studio
   ['dragenter', 'dragover'].forEach((evt) => {
     dom.dropZone.addEventListener(evt, (e) => {
       e.preventDefault();
@@ -876,7 +874,6 @@ function bindEvents() {
     }
   });
 
-  // Paste image directly from clipboard (Ctrl+V)
   window.addEventListener('paste', (e) => {
     const item = Array.from(e.clipboardData?.items || []).find((i) => i.type.startsWith('image/'));
     if (item) {
@@ -885,7 +882,6 @@ function bindEvents() {
     }
   });
 
-  // Return to Upload / Choose new photo
   dom.changePhotoBtn.addEventListener('click', () => {
     if (state.isProcessing) return;
     dom.fileInput.click();
@@ -899,7 +895,7 @@ function bindEvents() {
     });
   });
 
-  // Scale Toggle (2x / 4x)
+  // Scale Toggle (2x / 4x in Ultra 4x mode)
   dom.scaleButtons.forEach((btn) => {
     btn.addEventListener('click', () => {
       if (state.isProcessing) return;
@@ -909,14 +905,13 @@ function bindEvents() {
     });
   });
 
-  // Instant Color Presets
+  // Instant Color & Light Fix presets
   dom.presetChips.forEach((chip) => {
     chip.addEventListener('click', () => {
       if (state.isProcessing) return;
       state.colorPreset = chip.dataset.preset;
       dom.presetChips.forEach((c) => c.classList.toggle('active', c === chip));
       updateEnhanceButtonLabel();
-      // If user is already previewing an image in Color mode, apply instantaneously
       if (state.originalCanvas && state.mode === 'color') {
         runEnhancement();
       }
@@ -930,7 +925,7 @@ function bindEvents() {
     renderBlendedOutput();
   });
 
-  // Enhance & Cancel
+  // Re-run / Apply & Cancel
   dom.enhanceBtn.addEventListener('click', runEnhancement);
   dom.cancelProcessBtn.addEventListener('click', cancelEnhancement);
 
@@ -969,12 +964,12 @@ function bindEvents() {
   dom.downloadBtn.addEventListener('click', handleDownload);
   dom.shareBtn.addEventListener('click', handleShare);
 
-  // Clear local model cache
+  // Reset local saved studio data
   dom.clearCacheBtn.addEventListener('click', async () => {
     await clearModelCache();
-    engine.sessions.clear();
+    engine.clearSessions();
     await refreshCacheStatus();
-    showToast('Local AI model cache cleared.', 'info');
+    showToast('On-device AI Studio data cleared.', 'info');
   });
 
   setupComparisonInteractions();

@@ -429,12 +429,12 @@ export function runInstantColorEnhance(sourceCanvas, presetKey = 'studio') {
   try {
     const webglResult = runWebGLFilter(sourceCanvas, preset, stats);
     if (webglResult) {
-      return { canvas: webglResult, engine: 'WebGL GPU' };
+      return { canvas: webglResult, engine: 'Instant Studio' };
     }
   } catch (err) {
-    console.warn('[Clarix] WebGL filter fallback to Canvas2D:', err);
+    console.warn('[Clarix] Color filter fallback:', err);
   }
 
   const cpuResult = runCanvas2DFallback(sourceCanvas, preset, stats);
-  return { canvas: cpuResult, engine: 'Canvas2D' };
+  return { canvas: cpuResult, engine: 'Instant Studio' };
 }

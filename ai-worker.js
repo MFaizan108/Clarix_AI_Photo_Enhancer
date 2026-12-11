@@ -54,14 +54,14 @@ function ensureOrtLoaded() {
 
   try {
     importScripts(ORT_SCRIPT_URL);
-  } catch (err) {
+  } catch {
     throw new Error(
-      `Failed to load ONNX Runtime Web in worker (${err?.message || 'network error'}). Check your internet connection or use Instant Color & Denoise offline.`
+      'Unable to prepare the AI Studio right now. Check your internet connection or try Color & Light Fix offline.'
     );
   }
 
   if (typeof self.ort === 'undefined') {
-    throw new Error('ONNX Runtime Web loaded without exposing global ort object.');
+    throw new Error('Unable to initialize the on-device AI Studio.');
   }
 
   self.ort.env.wasm.wasmPaths = ORT_CDN_BASE;
@@ -131,9 +131,9 @@ async function fetchModelBytes(modelDef, jobId, signal, progressRange = { start:
     postProgress(jobId, {
       stage: 'download',
       percent: Math.round(progressRange.start + progressRange.span),
-      title: `Loaded ${modelDef.label}`,
-      subtitle: 'Loaded instantaneously from local device cache',
-      extra: `${(cached.byteLength / 1048576).toFixed(1)} MB cached`
+      title: 'Preparing AI Studio...',
+      subtitle: 'Loaded instantly from your device',
+      extra: 'On-Device AI'
     });
     return cached;
   }
@@ -149,13 +149,13 @@ async function fetchModelBytes(modelDef, jobId, signal, progressRange = { start:
 
       const response = await fetch(url, { signal, cache: isLocal ? 'no-cache' : 'default' });
       if (!response.ok) {
-        lastError = new Error(`HTTP ${response.status} from ${rawUrl}`);
+        lastError = new Error(`HTTP ${response.status}`);
         continue;
       }
 
       const contentType = (response.headers.get('content-type') || '').toLowerCase();
       if (contentType.includes('text/html') || contentType.includes('text/plain')) {
-        lastError = new Error(`Non-binary response from ${rawUrl}`);
+        lastError = new Error('Unexpected response format');
         continue;
       }
 
@@ -189,20 +189,18 @@ async function fetchModelBytes(modelDef, jobId, signal, progressRange = { start:
           lastReportTime = now;
           const frac = Math.min(0.99, received / expectedBytes);
           const pct = Math.round(progressRange.start + frac * progressRange.span);
-          const recvMB = (received / 1048576).toFixed(1);
-          const totMB = (expectedBytes / 1048576).toFixed(1);
           postProgress(jobId, {
             stage: 'download',
             percent: pct,
-            title: isLocal ? `Loading Local ${modelDef.label}` : `Downloading ${modelDef.label}`,
-            subtitle: isLocal ? 'Reading from local ./models folder' : 'One-time download • Cached privately on-device',
-            extra: `${recvMB} / ${totMB} MB`
+            title: 'Preparing AI Studio...',
+            subtitle: 'Setting up instant on-device enhancement (saved for future photos)',
+            extra: '100% Private'
           });
         }
       }
 
       if (received < 100_000) {
-        lastError = new Error(`File too small (${received} bytes) from ${rawUrl}`);
+        lastError = new Error('Incomplete download');
         continue;
       }
 
@@ -214,7 +212,7 @@ async function fetchModelBytes(modelDef, jobId, signal, progressRange = { start:
       }
 
       if (combined[0] === 0x3c) {
-        lastError = new Error(`Received HTML instead of ONNX binary from ${rawUrl}`);
+        lastError = new Error('Invalid engine file');
         continue;
       }
 
@@ -227,7 +225,7 @@ async function fetchModelBytes(modelDef, jobId, signal, progressRange = { start:
   }
 
   throw new Error(
-    `Could not load ${modelDef.label} from local folder or CDN mirrors. (${lastError?.message || 'Network unavailable'})`
+    `Could not prepare the AI Studio right now (${lastError?.message || 'network unavailable'}). Try Color & Light Fix offline.`
   );
 }
 
@@ -237,7 +235,7 @@ async function getSession(modelKey, jobId, signal, progressRange) {
   }
 
   const modelDef = MODEL_REGISTRY[modelKey];
-  if (!modelDef) throw new Error(`Unknown model key: ${modelKey}`);
+  if (!modelDef) throw new Error('Unknown enhancement engine');
 
   const ortRuntime = ensureOrtLoaded();
   const hasWebGPU = await detectWorkerWebGPU();
@@ -248,11 +246,9 @@ async function getSession(modelKey, jobId, signal, progressRange) {
   postProgress(jobId, {
     stage: 'init',
     percent: Math.min(82, Math.round(progressRange.start + progressRange.span)),
-    title: `Initializing ${modelDef.label}`,
-    subtitle: hasWebGPU
-      ? 'Compiling WebGPU neural shaders in background…'
-      : 'Compiling WebAssembly SIMD graph in background…',
-    extra: hasWebGPU ? 'WebGPU Worker' : 'WASM Worker'
+    title: 'Preparing AI Studio...',
+    subtitle: 'Warming up on-device clarity engine',
+    extra: 'Almost ready'
   });
 
   const tryProviders = hasWebGPU ? ['webgpu', 'wasm'] : ['wasm'];
@@ -269,7 +265,7 @@ async function getSession(modelKey, jobId, signal, progressRange) {
       break;
     } catch (err) {
       if (ep === 'webgpu') {
-        console.warn('[Clarix Worker] WebGPU session creation failed, falling back to WASM:', err);
+        console.warn('[Clarix] Switching to compatible on-device engine:', err);
       } else {
         throw err;
       }
@@ -277,7 +273,7 @@ async function getSession(modelKey, jobId, signal, progressRange) {
   }
 
   if (!session) {
-    throw new Error(`Failed to initialize ONNX session for ${modelDef.label}.`);
+    throw new Error('Could not start the on-device photo studio.');
   }
 
   const entry = { session, provider: chosenProvider, def: modelDef };
@@ -434,9 +430,11 @@ async function handleUpscale(msg, signal) {
       postProgress(jobId, {
         stage: 'tiles',
         percent: Math.round(rawPct * progressScale),
-        title: progressScale < 1 ? 'Enhancing Portrait Background…' : `Upscaling ${targetScale}× HD…`,
-        subtitle: `Processing tile ${tileIndex} of ${totalTiles} (${tw}×${th}px)`,
-        extra: `${epLabel} • Tile ${tileIndex}/${totalTiles}`
+        title: 'Sharpening & Enhancing Details...',
+        subtitle: progressScale < 1
+          ? 'Boosting photo clarity before portrait refinement'
+          : `Enhancing crisp ${targetScale}× HD details`,
+        extra: '100% Private'
       });
 
       const tileRGBA = extractClampedTileRGBA(srcData, inW, inH, tx, ty, tw, th);
@@ -505,9 +503,11 @@ async function handleUpscale(msg, signal) {
   postProgress(jobId, {
     stage: 'finalize',
     percent: Math.round(95 * progressScale),
-    title: 'Finalizing HD Image…',
-    subtitle: targetScale === 2 ? 'Supersampling crisp 2× output' : 'Assembling full 4× HD canvas',
-    extra: `${epLabel} • Finalizing`
+    title: progressScale < 1 ? 'Sharpening & Enhancing Details...' : 'Finalizing HD Photo...',
+    subtitle: progressScale < 1
+      ? 'Preparing portrait clarity pass'
+      : 'Polishing your crystal-clear HD photo',
+    extra: 'Almost done'
   });
 
   const outRGBA = new Uint8ClampedArray(totalOutPixels * 4);
@@ -554,13 +554,13 @@ async function handleFaceRestore(msg, signal) {
   for (let idx = 0; idx < crops.length; idx++) {
     if (signal.aborted) throw new DOMException('Cancelled', 'AbortError');
 
-    const pct = Math.min(96, Math.round(82 + ((idx) / Math.max(1, crops.length)) * 14));
+    const pct = Math.min(95, Math.round(82 + ((idx) / Math.max(1, crops.length)) * 13));
     postProgress(jobId, {
       stage: 'tiles',
       percent: pct,
-      title: 'Restoring Face Details…',
-      subtitle: `Running GFPGAN v1.4 tight head restoration (${idx + 1}/${crops.length})`,
-      extra: `${epLabel} • GFPGAN`
+      title: 'Sharpening & Enhancing Details...',
+      subtitle: 'Refining facial clarity and natural portrait textures',
+      extra: 'Portrait AI'
     });
 
     const origBytes = new Uint8ClampedArray(crops[idx]);
@@ -683,7 +683,7 @@ self.onmessage = async (event) => {
       type: 'error',
       jobId,
       name: err?.name || 'Error',
-      message: err?.message || 'ONNX worker inference failed.'
+      message: err?.message || 'Unable to enhance this photo right now.'
     });
   } finally {
     activeControllers.delete(jobId);

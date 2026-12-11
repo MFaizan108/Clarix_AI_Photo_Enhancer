@@ -200,12 +200,13 @@ function drawCenteredSquareCrop(srcCanvas, box, targetCtx, targetSize = 512) {
 }
 
 /**
- * Estimate tight square head bounding box for GFPGAN v1.4 restoration (~25% forehead/chin margin):
+ * Estimate tight square head bounding box for portrait face restoration (~25% forehead/chin margin):
  * 1) Uses native browser FaceDetector API when available
  * 2) Falls back to a multi-scale sliding-window skin + facial-contrast head detector
- *    so GFPGAN always gets a tight head crop rather than torso/background.
+ * When `requireHighConfidence` is true (used by Smart HD Auto mode), returns [] on non-portrait scenes
+ * so landscapes/cityscapes skip face processing and finish rapidly.
  */
-async function detectPortraitFaceBoxes(canvas) {
+async function detectPortraitFaceBoxes(canvas, { requireHighConfidence = false } = {}) {
   const w = canvas.width;
   const h = canvas.height;
   const minDim = Math.min(w, h);
@@ -227,6 +228,10 @@ async function detectPortraitFaceBoxes(canvas) {
             detectedByApi: true
           };
         });
+      }
+      if (requireHighConfidence) {
+        // Native FaceDetector confirmed zero faces in the photo
+        return [];
       }
     } catch {
       // Fallback below
@@ -354,7 +359,8 @@ async function detectPortraitFaceBoxes(canvas) {
     }
   }
 
-  if (bestBox && bestScore > 0.16) {
+  const minScoreThreshold = requireHighConfidence ? 0.24 : 0.16;
+  if (bestBox && bestScore > minScoreThreshold) {
     const rawSize = (bestBox.size / scale) * 1.26;
     const size = Math.round(Math.max(minDim * 0.26, Math.min(minDim * 0.70, rawSize)));
     const cx = (bestBox.x + bestBox.size * 0.5) / scale;
@@ -365,6 +371,10 @@ async function detectPortraitFaceBoxes(canvas) {
       size,
       detectedByApi: false
     }];
+  }
+
+  if (requireHighConfidence) {
+    return [];
   }
 
   const fallbackSize = Math.round(minDim * 0.58);
@@ -557,14 +567,172 @@ export class ClarixAIEngine {
         onProgress?.({
           stage: 'done',
           percent: 100,
-          title: 'Enhancement Complete',
+          title: 'Finalizing HD Photo...',
           subtitle: `${resultCanvas.width}×${resultCanvas.height}px ready`,
-          extra: this.activeProvider === 'webgpu' ? 'WebGPU' : 'WASM'
+          extra: 'Complete'
         });
       }
 
       return {
         canvas: resultCanvas,
+        provider: this.activeProvider,
+        safetyInfo: safe
+      };
+    } finally {
+      if (safe.ownsCanvas) {
+        disposeCanvas(safe.canvas);
+      }
+    }
+  }
+
+  /**
+   * Default Auto Mode: Smart HD & Face Restore.
+   * Combines a crisp 2x HD clarity/upscale pass with automatic portrait face restoration
+   * whenever a face is confidently detected in the photo.
+   */
+  async runSmartEnhance(sourceCanvas, { enhanceFaces = true, onProgress, signal } = {}) {
+    const mobile = isMobileOrLowMemory();
+    const safe = prepareSafeInputCanvas(sourceCanvas, mobile ? 768 : 1024);
+
+    try {
+      // Detect if the photo contains a portrait face before choosing single-pass vs dual-pass progress
+      const detectedBoxes = enhanceFaces
+        ? await detectPortraitFaceBoxes(safe.canvas, { requireHighConfidence: true })
+        : [];
+      const shouldRestoreFace = enhanceFaces && detectedBoxes.length > 0;
+
+      // Step 1: Crisp 2x HD clarity & upscale pass
+      const hdRes = await this.runUpscale(safe.canvas, {
+        targetScale: 2,
+        signal,
+        progressScale: shouldRestoreFace ? 0.52 : 1.0,
+        onProgress
+      });
+
+      const baseCanvas = hdRes.canvas;
+      if (!shouldRestoreFace) {
+        return {
+          canvas: baseCanvas,
+          faceRestored: false,
+          provider: hdRes.provider,
+          safetyInfo: safe
+        };
+      }
+
+      if (signal?.aborted) {
+        disposeCanvas(baseCanvas);
+        throw new DOMException('Cancelled', 'AbortError');
+      }
+
+      // Step 2: Scale detected face box(es) cleanly to the 2x HD canvas & restore facial clarity
+      const scaleX = baseCanvas.width / safe.safeWidth;
+      const scaleY = baseCanvas.height / safe.safeHeight;
+      const scaledBoxes = detectedBoxes.map((b) => ({
+        x: Math.round(b.x * scaleX),
+        y: Math.round(b.y * scaleY),
+        size: Math.round(b.size * Math.max(scaleX, scaleY))
+      }));
+
+      const cropCanvas = document.createElement('canvas');
+      cropCanvas.width = 512;
+      cropCanvas.height = 512;
+      const cropCtx = cropCanvas.getContext('2d', { willReadFrequently: true });
+
+      const centeredBoxes = [];
+      const cropBuffers = [];
+
+      try {
+        for (const box of scaledBoxes) {
+          const size = Math.max(64, Math.min(box.size, Math.max(baseCanvas.width, baseCanvas.height)));
+          const centeredBox = { x: box.x, y: box.y, size };
+          centeredBoxes.push(centeredBox);
+
+          drawCenteredSquareCrop(baseCanvas, centeredBox, cropCtx, 512);
+          const cropImgData = cropCtx.getImageData(0, 0, 512, 512);
+          const copy = new Uint8ClampedArray(cropImgData.data);
+          cropBuffers.push(copy.buffer);
+        }
+      } finally {
+        disposeCanvas(cropCanvas);
+      }
+
+      const workerRes = await this.runWorkerTask(
+        {
+          type: 'faceRestore',
+          crops: cropBuffers,
+          progressBase: 52,
+          progressSpan: 32
+        },
+        cropBuffers,
+        { onProgress, signal }
+      );
+
+      this.activeProvider = workerRes.provider || this.activeProvider;
+
+      onProgress?.({
+        stage: 'finalize',
+        percent: 96,
+        title: 'Finalizing HD Photo...',
+        subtitle: 'Blending natural portrait detail & HD clarity',
+        extra: 'Almost done'
+      });
+
+      const baseCtx = baseCanvas.getContext('2d');
+      const restoredCanvas = document.createElement('canvas');
+      restoredCanvas.width = 512;
+      restoredCanvas.height = 512;
+      const restoredCtx = restoredCanvas.getContext('2d');
+
+      const maskedCanvas = document.createElement('canvas');
+      maskedCanvas.width = 512;
+      maskedCanvas.height = 512;
+      const mctx = maskedCanvas.getContext('2d');
+
+      try {
+        for (let idx = 0; idx < workerRes.restoredBuffers.length; idx++) {
+          const box = centeredBoxes[idx];
+          const rgba = new Uint8ClampedArray(workerRes.restoredBuffers[idx]);
+          restoredCtx.putImageData(new ImageData(rgba, 512, 512), 0, 0);
+
+          mctx.globalCompositeOperation = 'source-over';
+          mctx.clearRect(0, 0, 512, 512);
+          mctx.drawImage(restoredCanvas, 0, 0);
+          mctx.globalCompositeOperation = 'destination-in';
+          mctx.save();
+          mctx.translate(256, 256);
+          mctx.scale(0.88, 1.0);
+          const grad = mctx.createRadialGradient(0, 0, 145, 0, 0, 248);
+          grad.addColorStop(0, 'rgba(0,0,0,1)');
+          grad.addColorStop(0.68, 'rgba(0,0,0,0.94)');
+          grad.addColorStop(1, 'rgba(0,0,0,0)');
+          mctx.fillStyle = grad;
+          mctx.fillRect(-300, -300, 600, 600);
+          mctx.restore();
+
+          baseCtx.save();
+          // Natural 78% portrait blend over crisp 2x HD base preserves realistic skin & beard texture
+          baseCtx.globalAlpha = 0.78;
+          baseCtx.imageSmoothingEnabled = true;
+          baseCtx.imageSmoothingQuality = 'high';
+          baseCtx.drawImage(maskedCanvas, 0, 0, 512, 512, box.x, box.y, box.size, box.size);
+          baseCtx.restore();
+        }
+      } finally {
+        disposeCanvas(restoredCanvas);
+        disposeCanvas(maskedCanvas);
+      }
+
+      onProgress?.({
+        stage: 'done',
+        percent: 100,
+        title: 'Finalizing HD Photo...',
+        subtitle: `${baseCanvas.width}×${baseCanvas.height}px portrait ready`,
+        extra: 'Complete'
+      });
+
+      return {
+        canvas: baseCanvas,
+        faceRestored: true,
         provider: this.activeProvider,
         safetyInfo: safe
       };
@@ -690,9 +858,9 @@ export class ClarixAIEngine {
       onProgress?.({
         stage: 'done',
         percent: 100,
-        title: 'Face Restoration Complete',
-        subtitle: `${baseCanvas.width}×${baseCanvas.height}px portrait restored`,
-        extra: this.activeProvider === 'webgpu' ? 'WebGPU' : 'WASM'
+        title: 'Finalizing HD Photo...',
+        subtitle: `${baseCanvas.width}×${baseCanvas.height}px portrait ready`,
+        extra: 'Complete'
       });
 
       return {

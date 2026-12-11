@@ -24,13 +24,13 @@
     <circle cx="70" cy="31" r="3.2" fill="#22D3EE"/>
   </g>
   <text x="120" y="315" fill="#F9FAFB" font-family="system-ui, -apple-system, sans-serif" font-size="78" font-weight="800" letter-spacing="-2">Clarix</text>
-  <text x="120" y="378" fill="#9CA3AF" font-family="system-ui, -apple-system, sans-serif" font-size="34" font-weight="500">AI Photo Enhancer • 100% On-Device WebGPU &amp; WASM</text>
+  <text x="120" y="378" fill="#9CA3AF" font-family="system-ui, -apple-system, sans-serif" font-size="34" font-weight="500">AI Photo Enhancer • 100% Private On-Device Studio</text>
   <g transform="translate(120, 425)">
-    <rect width="248" height="48" rx="24" fill="#1E293B" stroke="#334155"/>
-    <text x="24" y="31" fill="#A5F3FC" font-family="system-ui, sans-serif" font-size="20" font-weight="600">4x HD Real-ESRGAN</text>
-    <rect x="268" width="232" height="48" rx="24" fill="#1E293B" stroke="#334155"/>
-    <text x="292" y="31" fill="#C7D2FE" font-family="system-ui, sans-serif" font-size="20" font-weight="600">GFPGAN Face Restore</text>
-    <rect x="520" width="236" height="48" rx="24" fill="#1E293B" stroke="#334155"/>
-    <text x="544" y="31" fill="#86EFAC" font-family="system-ui, sans-serif" font-size="20" font-weight="600">Zero Server Uploads</text>
+    <rect width="278" height="48" rx="24" fill="#1E293B" stroke="#334155"/>
+    <text x="24" y="31" fill="#A5F3FC" font-family="system-ui, sans-serif" font-size="20" font-weight="600">Smart HD &amp; Face Restore</text>
+    <rect x="296" width="218" height="48" rx="24" fill="#1E293B" stroke="#334155"/>
+    <text x="320" y="31" fill="#C7D2FE" font-family="system-ui, sans-serif" font-size="20" font-weight="600">Ultra 4x Upscale</text>
+    <rect x="532" width="236" height="48" rx="24" fill="#1E293B" stroke="#334155"/>
+    <text x="556" y="31" fill="#86EFAC" font-family="system-ui, sans-serif" font-size="20" font-weight="600">Zero Server Uploads</text>
   </g>
 </svg>

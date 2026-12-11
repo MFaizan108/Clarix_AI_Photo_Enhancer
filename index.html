@@ -3,12 +3,12 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
-  <title>Clarix — AI Photo Enhancer | 100% On-Device WebGPU Upscaler</title>
+  <title>Clarix — AI Photo Enhancer | Instant On-Device HD Clarity</title>
 
   <!-- Primary SEO Meta Tags -->
-  <meta name="title" content="Clarix — AI Photo Enhancer | 100% On-Device WebGPU Upscaler" />
-  <meta name="description" content="Upscale blurry photos to 4x HD, restore portraits Remini-style, and denoise images 100% privately inside your browser using WebGPU & ONNX Runtime Web. Zero uploads, completely free." />
-  <meta name="keywords" content="AI photo enhancer, Real-ESRGAN browser, GFPGAN WebGPU, ONNX Runtime Web, upscale photo online free, private AI upscaler, Remini alternative offline" />
+  <meta name="title" content="Clarix — AI Photo Enhancer | Instant On-Device HD Clarity" />
+  <meta name="description" content="Restore blurry photos to crystal-clear HD, sharpen portrait faces, upscale up to 4x, and fix lighting automatically—100% private and directly on your device with zero uploads." />
+  <meta name="keywords" content="AI photo enhancer, upscale photo online free, unblur photos, portrait photo clarity, private on-device photo enhancer, HD photo restorer" />
   <meta name="author" content="Clarix Studio" />
   <meta name="robots" content="index, follow" />
 
@@ -23,14 +23,14 @@
   <!-- OpenGraph / Social Sharing -->
   <meta property="og:type" content="website" />
   <meta property="og:title" content="Clarix — AI Photo Enhancer (100% Private & On-Device)" />
-  <meta property="og:description" content="Turn blurry, low-res photos into crisp 4x HD directly in your browser using WebGPU & WASM AI. No servers, no watermarks, zero uploads." />
+  <meta property="og:description" content="Turn blurry, low-res photos into crisp HD automatically right on your device. No servers, no watermarks, zero uploads." />
   <meta property="og:image" content="./assets/og-preview.svg" />
   <meta name="twitter:card" content="summary_large_image" />
   <meta name="twitter:title" content="Clarix — AI Photo Enhancer" />
-  <meta name="twitter:description" content="100% client-side AI Photo Upscaler, Face Restorer & Color Enhancer powered by ONNX Runtime Web." />
+  <meta name="twitter:description" content="100% private, instant on-device AI photo clarity, portrait restoration, and 4x upscaling." />
   <meta name="twitter:image" content="./assets/og-preview.svg" />
 
-  <!-- Icons & PWA Manifest (all relative paths for Cloudflare / Vercel / GitHub Pages) -->
+  <!-- Icons & PWA Manifest -->
   <link rel="icon" type="image/svg+xml" href="./assets/favicon.svg" />
   <link rel="apple-touch-icon" sizes="192x192" href="./assets/icon-192.png" />
   <link rel="manifest" href="./manifest.json" />
@@ -77,17 +77,12 @@
       </a>
 
       <div class="header-badges">
-        <div class="privacy-badge" title="Your photos never leave your device. All AI runs locally in your browser.">
+        <div class="privacy-badge" title="Your photos never leave your device. All AI runs privately right in your browser.">
           <svg class="icon-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>
             <path d="m9 12 2 2 4-4"/>
           </svg>
-          <span>100% Private <span class="hide-xs">&bull; Runs On-Device</span></span>
-        </div>
-
-        <div id="runtimeBadge" class="runtime-badge" title="Active On-Device AI Accelerator">
-          <span class="status-dot"></span>
-          <span id="runtimeLabel">Detecting AI…</span>
+          <span>100% Private <span class="hide-xs">&bull; Instant On-Device AI</span></span>
         </div>
 
         <button id="installPwaBtn" class="btn-ghost-sm hidden" type="button" title="Install Clarix App">
@@ -111,10 +106,10 @@
           <svg class="icon-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
             <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/>
           </svg>
-          WebGPU &amp; ONNX Neural Studio
+          Instant AI Photo Studio
         </span>
         <h1>Restore Blurry Photos to <span class="gradient-text">Crystal-Clear HD</span></h1>
-        <p>Enhance resolution up to 4&times;, recover crisp portrait details, and fix lighting right inside your browser—zero cloud uploads, zero watermarks.</p>
+        <p>Drop any photo to automatically sharpen blurry faces, boost photo clarity up to 4&times;, and balance natural lighting right on your device—zero uploads, zero watermarks.</p>
       </div>
 
       <div id="dropZone" class="drop-zone" role="button" tabindex="0" aria-label="Drop a photo here or tap to upload">
@@ -128,7 +123,7 @@
           </svg>
         </div>
         <h2>Drop a photo here or <span class="link-accent">tap to browse</span></h2>
-        <p class="drop-hint">Supports JPG, PNG, WebP &bull; Auto-safe mobile memory guard</p>
+        <p class="drop-hint">Supports JPG, PNG, WebP &bull; Enhances automatically on upload</p>
         <div class="drop-cta-row">
           <span class="btn-primary btn-upload-fake">
             <svg class="icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -144,17 +139,17 @@
       <!-- Built-in 1-Click Sample Photos -->
       <div class="samples-block">
         <div class="samples-header">
-          <span class="samples-title">No photo handy? Try a built-in low-res sample:</span>
+          <span class="samples-title">No photo handy? Try a sample and watch it enhance automatically:</span>
         </div>
         <div class="samples-grid">
           <button type="button" class="sample-card" data-sample="portrait">
             <div class="sample-thumb-wrap">
               <img id="sampleThumbPortrait" alt="Blurry low-res portrait test image" />
-              <span class="sample-badge">Blurry 240px</span>
+              <span class="sample-badge">Blurry Portrait</span>
             </div>
             <div class="sample-meta">
               <strong>Vintage Portrait</strong>
-              <span>Soft focus &bull; Ideal for Face / 4&times;</span>
+              <span>Soft focus &bull; Auto face &amp; HD restore</span>
             </div>
             <span class="sample-arrow" aria-hidden="true">&rarr;</span>
           </button>
@@ -162,11 +157,11 @@
           <button type="button" class="sample-card" data-sample="city">
             <div class="sample-thumb-wrap">
               <img id="sampleThumbCity" alt="Low-res city skyline test image" />
-              <span class="sample-badge">Low-Res 280px</span>
+              <span class="sample-badge">Low-Res Scene</span>
             </div>
             <div class="sample-meta">
               <strong>Neon Harbor Skyline</strong>
-              <span>Fine details &bull; Ideal for HD 4&times;</span>
+              <span>Fine details &bull; Auto clarity boost</span>
             </div>
             <span class="sample-arrow" aria-hidden="true">&rarr;</span>
           </button>
@@ -177,15 +172,15 @@
       <div class="feature-pills">
         <div class="feature-item">
           <span class="feature-dot dot-indigo"></span>
-          <span><strong>Real-ESRGAN</strong> Tiled 2&times;/4&times; Upscale</span>
+          <span><strong>Smart HD &amp; Face Restore</strong></span>
         </div>
         <div class="feature-item">
           <span class="feature-dot dot-cyan"></span>
-          <span><strong>GFPGAN v1.4</strong> Lazy Face Restoration</span>
+          <span><strong>Ultra 4&times; Upscale</strong></span>
         </div>
         <div class="feature-item">
           <span class="feature-dot dot-emerald"></span>
-          <span><strong>WebGL Instant</strong> Color &amp; Denoise (&lt;1s)</span>
+          <span><strong>Instant Color &amp; Light Fix</strong></span>
         </div>
       </div>
     </section>
@@ -218,7 +213,7 @@
           </div>
         </div>
 
-        <!-- Memory Guard Notice Banner (only visible if input was safely downscaled) -->
+        <!-- Auto Optimization Notice Banner (only visible if a very large input was resized for smooth processing) -->
         <div id="safetyNotice" class="safety-notice hidden" role="status">
           <svg class="icon-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
             <circle cx="12" cy="12" r="10"/>
@@ -283,14 +278,14 @@
                   <circle class="spin-arc" cx="24" cy="24" r="20" fill="none" stroke-width="4" stroke-linecap="round" />
                 </svg>
               </div>
-              <h3 id="progressTitle">Enhancing Photo…</h3>
-              <p id="progressSubtitle" class="progress-sub">Preparing on-device AI session</p>
+              <h3 id="progressTitle">Preparing AI Studio...</h3>
+              <p id="progressSubtitle" class="progress-sub">Enhancing your photo privately on-device</p>
               <div class="progress-bar-track">
                 <div id="progressBarFill" class="progress-bar-fill" style="width: 0%"></div>
               </div>
               <div class="progress-meta-row">
                 <span id="progressPercent">0%</span>
-                <span id="progressExtra">Initializing…</span>
+                <span id="progressExtra">Getting ready...</span>
               </div>
               <button id="cancelProcessBtn" class="btn-cancel" type="button">Cancel</button>
             </div>
@@ -312,23 +307,73 @@
               <circle cx="12" cy="12" r="10"/>
               <polyline points="12 6 12 12 16 14"/>
             </svg>
-            <span id="timingText">Enhanced in 0.4s</span>
+            <span id="timingText">Enhanced in 1.2s</span>
           </div>
         </div>
       </div>
 
       <!-- Right / Bottom: Controls & Export Panel -->
       <aside class="controls-column">
-        <!-- Enhancement Mode Selector -->
+        <!-- Export & Share Card (Prominent once enhanced) -->
+        <div id="exportCard" class="control-card export-card">
+          <div class="card-heading">
+            <h3>Save &amp; Share HD</h3>
+            <span id="exportDimTag" class="card-tag muted">Enhancing…</span>
+          </div>
+
+          <div class="subpanel-row">
+            <span class="subpanel-label">File Format</span>
+            <div class="segmented-control" role="group" aria-label="Export format">
+              <button type="button" class="seg-btn active" data-format="png">PNG Crisp</button>
+              <button type="button" class="seg-btn" data-format="jpeg">JPG Compact</button>
+            </div>
+          </div>
+
+          <div class="export-actions">
+            <button id="downloadBtn" class="btn-download" type="button" disabled>
+              <svg class="icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
+                <polyline points="7 10 12 15 17 10"/>
+                <line x1="12" y1="15" x2="12" y2="3"/>
+              </svg>
+              <span>Download HD</span>
+            </button>
+
+            <button id="shareBtn" class="btn-secondary" type="button" disabled title="Share enhanced photo">
+              <svg class="icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <circle cx="18" cy="5" r="3"/>
+                <circle cx="6" cy="12" r="3"/>
+                <circle cx="18" cy="19" r="3"/>
+                <line x1="8.59" y1="13.51" x2="15.42" y2="17.49"/>
+                <line x1="15.41" y1="6.51" x2="8.59" y2="10.49"/>
+              </svg>
+              <span id="shareBtnText">Share</span>
+            </button>
+          </div>
+        </div>
+
+        <!-- Enhancement Controls Card -->
         <div class="control-card">
           <div class="card-heading">
-            <h3>Enhancement Mode</h3>
-            <span class="card-tag">On-Device AI</span>
+            <h3>Enhancement Studio</h3>
+            <span class="card-tag">Auto AI</span>
           </div>
 
           <div class="mode-tabs" role="tablist" aria-label="Enhancement mode">
-            <button type="button" class="mode-tab active" role="tab" aria-selected="true" data-mode="upscale">
+            <button type="button" class="mode-tab active" role="tab" aria-selected="true" data-mode="smart">
               <span class="mode-icon mode-icon-indigo">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="m12 3-1.912 5.813a2 2 0 0 1-1.275 1.275L3 12l5.813 1.912a2 2 0 0 1 1.275 1.275L12 21l1.912-5.813a2 2 0 0 1 1.275-1.275L21 12l-5.813-1.912a2 2 0 0 1-1.275-1.275L12 3Z"/>
+                </svg>
+              </span>
+              <span class="mode-info">
+                <strong>Smart HD &amp; Face Restore</strong>
+                <small>Automatically sharpens blurry faces and enhances photo clarity</small>
+              </span>
+            </button>
+
+            <button type="button" class="mode-tab" role="tab" aria-selected="false" data-mode="upscale">
+              <span class="mode-icon mode-icon-cyan">
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                   <polyline points="15 3 21 3 21 9"/>
                   <polyline points="9 21 3 21 3 15"/>
@@ -337,21 +382,8 @@
                 </svg>
               </span>
               <span class="mode-info">
-                <strong>HD Upscale</strong>
-                <small>2&times; / 4&times; Real-ESRGAN (~4.6 MB)</small>
-              </span>
-            </button>
-
-            <button type="button" class="mode-tab" role="tab" aria-selected="false" data-mode="face">
-              <span class="mode-icon mode-icon-cyan">
-                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                  <path d="M12 2a5 5 0 0 1 5 5v2a5 5 0 0 1-10 0V7a5 5 0 0 1 5-5z"/>
-                  <path d="M20 21a8 8 0 0 0-16 0"/>
-                </svg>
-              </span>
-              <span class="mode-info">
-                <strong>Face Enhance</strong>
-                <small>Remini-Style GFPGAN (Lazy Load)</small>
+                <strong>Ultra 4&times; Upscale</strong>
+                <small>Boosts resolution up to 4&times; for crisp, large-format details</small>
               </span>
             </button>
 
@@ -368,55 +400,48 @@
                 </svg>
               </span>
               <span class="mode-info">
-                <strong>Color &amp; Denoise</strong>
-                <small>Instant WebGL (&lt;1s, Offline)</small>
+                <strong>Color &amp; Light Fix</strong>
+                <small>Balances brightness, contrast, and natural colors</small>
               </span>
             </button>
           </div>
 
-          <!-- Sub-panel: Upscale Options -->
-          <div id="upscaleOptions" class="mode-subpanel">
+          <!-- Sub-panel: Smart HD & Face Restore Options -->
+          <div id="smartOptions" class="mode-subpanel">
             <div class="subpanel-row">
-              <span class="subpanel-label">Output Resolution</span>
-              <div class="segmented-control" role="group" aria-label="Upscale factor">
-                <button type="button" class="seg-btn active" data-scale="2">2&times; HD</button>
-                <button type="button" class="seg-btn" data-scale="4">4&times; Ultra</button>
-              </div>
-            </div>
-            <p class="subpanel-desc">Fast tiled neural inference (384px desktop / 256px mobile tiles, 12px overlap) unblurs textures &amp; edges safely without crashing mobile memory.</p>
-          </div>
-
-          <!-- Sub-panel: Face Enhance Options -->
-          <div id="faceOptions" class="mode-subpanel hidden">
-            <div class="subpanel-row">
-              <label class="toggle-row" for="faceUpscaleBg">
-                <span class="subpanel-label">Also 2&times; Upscale Background</span>
-                <input id="faceUpscaleBg" type="checkbox" class="toggle-input" />
+              <label class="toggle-row" for="smartFaceToggle">
+                <span class="subpanel-label">Auto Portrait Face Clarity</span>
+                <input id="smartFaceToggle" type="checkbox" class="toggle-input" checked />
                 <span class="toggle-track"></span>
               </label>
             </div>
-            <div class="info-callout">
-              <svg class="icon-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
-                <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
-                <polyline points="7 10 12 15 17 10"/>
-                <line x1="12" y1="15" x2="12" y2="3"/>
-              </svg>
-              <span><strong>GFPGAN v1.4 (FP16, ~162 MB)</strong> downloads lazily on first use and caches locally in your browser for instant offline reuse.</span>
-            </div>
+            <p class="subpanel-desc">Automatically detects faces to restore natural portrait detail while sharpening your entire photo to crisp 2&times; HD.</p>
           </div>
 
-          <!-- Sub-panel: Instant Color & Denoise Options -->
+          <!-- Sub-panel: Ultra 4x Upscale Options -->
+          <div id="upscaleOptions" class="mode-subpanel hidden">
+            <div class="subpanel-row">
+              <span class="subpanel-label">Output Resolution</span>
+              <div class="segmented-control" role="group" aria-label="Upscale factor">
+                <button type="button" class="seg-btn" data-scale="2">2&times; HD</button>
+                <button type="button" class="seg-btn active" data-scale="4">4&times; Ultra</button>
+              </div>
+            </div>
+            <p class="subpanel-desc">Reconstructs crisp edges and fine textures for large displays, prints, and close-up zooms.</p>
+          </div>
+
+          <!-- Sub-panel: Instant Color & Light Fix Options -->
           <div id="colorOptions" class="mode-subpanel hidden">
-            <div class="preset-chips" role="group" aria-label="Color and denoise presets">
+            <div class="preset-chips" role="group" aria-label="Color and light presets">
               <button type="button" class="preset-chip active" data-preset="studio">Auto Studio</button>
               <button type="button" class="preset-chip" data-preset="vivid">Vivid Pop</button>
               <button type="button" class="preset-chip" data-preset="denoise">Night Denoise</button>
               <button type="button" class="preset-chip" data-preset="crisp">Crisp Detail</button>
             </div>
-            <p class="subpanel-desc">GPU-accelerated WebGL bilateral denoise, auto white balance, shadow recovery &amp; micro-contrast sharpening in under 1 second.</p>
+            <p class="subpanel-desc">Instant natural lighting, smooth noise reduction, and gentle clarity with highlight protection.</p>
           </div>
 
-          <!-- Sharpness / Enhancement Strength Slider -->
+          <!-- Enhancement Strength Slider -->
           <div class="slider-control">
             <div class="slider-header">
               <label for="strengthSlider">Enhancement Strength</label>
@@ -425,65 +450,27 @@
             <input id="strengthSlider" type="range" min="0" max="100" value="100" step="1" class="range-input" />
             <div class="slider-scale">
               <span>Original (0%)</span>
-              <span>Balanced</span>
+              <span>Natural</span>
               <span>Max HD (100%)</span>
             </div>
           </div>
 
-          <!-- Primary Enhance CTA -->
+          <!-- Re-run / Apply Mode Action Button -->
           <button id="enhanceBtn" class="btn-primary btn-enhance" type="button">
             <svg class="icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <path d="m12 3-1.912 5.813a2 2 0 0 1-1.275 1.275L3 12l5.813 1.912a2 2 0 0 1 1.275 1.275L12 21l1.912-5.813a2 2 0 0 1 1.275-1.275L21 12l-5.813-1.912a2 2 0 0 1-1.275-1.275L12 3Z"/>
             </svg>
-            <span id="enhanceBtnText">Enhance 2&times; HD</span>
+            <span id="enhanceBtnText">Apply Smart HD</span>
           </button>
         </div>
 
-        <!-- Export & Share Card -->
-        <div id="exportCard" class="control-card export-card">
-          <div class="card-heading">
-            <h3>Export &amp; Share</h3>
-            <span id="exportDimTag" class="card-tag muted">Ready after enhance</span>
-          </div>
-
-          <div class="subpanel-row">
-            <span class="subpanel-label">File Format</span>
-            <div class="segmented-control" role="group" aria-label="Export format">
-              <button type="button" class="seg-btn active" data-format="png">PNG Lossless</button>
-              <button type="button" class="seg-btn" data-format="jpeg">JPG 95%</button>
-            </div>
-          </div>
-
-          <div class="export-actions">
-            <button id="downloadBtn" class="btn-download" type="button" disabled>
-              <svg class="icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
-                <polyline points="7 10 12 15 17 10"/>
-                <line x1="12" y1="15" x2="12" y2="3"/>
-              </svg>
-              <span>Download HD Image</span>
-            </button>
-
-            <button id="shareBtn" class="btn-secondary" type="button" disabled title="Share enhanced photo">
-              <svg class="icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <circle cx="18" cy="5" r="3"/>
-                <circle cx="6" cy="12" r="3"/>
-                <circle cx="18" cy="19" r="3"/>
-                <line x1="8.59" y1="13.51" x2="15.42" y2="17.49"/>
-                <line x1="15.41" y1="6.51" x2="8.59" y2="10.49"/>
-              </svg>
-              <span id="shareBtnText">Share</span>
-            </button>
-          </div>
-        </div>
-
-        <!-- On-Device Model Cache Status -->
+        <!-- Local Studio Offline Status -->
         <div class="cache-footer">
           <div class="cache-info">
             <span class="cache-dot" id="cacheDot"></span>
-            <span id="cacheStatusText">Checking local AI model cache…</span>
+            <span id="cacheStatusText">On-device AI Studio ready</span>
           </div>
-          <button id="clearCacheBtn" class="btn-link-muted hidden" type="button">Clear Cache</button>
+          <button id="clearCacheBtn" class="btn-link-muted hidden" type="button">Reset Studio Data</button>
         </div>
       </aside>
     </section>
@@ -491,7 +478,7 @@
 
   <footer class="app-footer">
     <p>
-      <strong>Clarix</strong> runs 100% locally in your browser with ONNX Runtime Web (WebGPU / WASM). No images are ever uploaded to any server.
+      <strong>Clarix</strong> enhances your photos 100% privately right on your device. No images are ever uploaded to any server.
     </p>
   </footer>
 
