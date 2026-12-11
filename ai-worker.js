@@ -43,6 +43,7 @@ const MODEL_REGISTRY = {
 };
 
 const sessions = new Map();
+const inFlightSessions = new Map();
 const activeControllers = new Map();
 let ortLoaded = false;
 let detectedWebGPU = null;
@@ -230,55 +231,76 @@ async function fetchModelBytes(modelDef, jobId, signal, progressRange = { start:
 }
 
 async function getSession(modelKey, jobId, signal, progressRange) {
+  // Persistently reuse cached InferenceSession across multiple photos (skip download & recompile)
   if (sessions.has(modelKey)) {
+    postProgress(jobId, {
+      stage: 'init',
+      percent: Math.max(10, Math.round(progressRange.start + progressRange.span * 0.4)),
+      title: 'Preparing AI Studio...',
+      subtitle: 'Using warmed on-device AI session',
+      extra: 'Instant Ready'
+    });
     return sessions.get(modelKey);
   }
 
-  const modelDef = MODEL_REGISTRY[modelKey];
-  if (!modelDef) throw new Error('Unknown enhancement engine');
+  if (inFlightSessions.has(modelKey)) {
+    return inFlightSessions.get(modelKey);
+  }
 
-  const ortRuntime = ensureOrtLoaded();
-  const hasWebGPU = await detectWorkerWebGPU();
-  const modelBytes = await fetchModelBytes(modelDef, jobId, signal, progressRange);
+  const loadPromise = (async () => {
+    const modelDef = MODEL_REGISTRY[modelKey];
+    if (!modelDef) throw new Error('Unknown enhancement engine');
 
-  if (signal.aborted) throw new DOMException('Cancelled', 'AbortError');
+    const ortRuntime = ensureOrtLoaded();
+    const hasWebGPU = await detectWorkerWebGPU();
+    const modelBytes = await fetchModelBytes(modelDef, jobId, signal, progressRange);
 
-  postProgress(jobId, {
-    stage: 'init',
-    percent: Math.min(82, Math.round(progressRange.start + progressRange.span)),
-    title: 'Preparing AI Studio...',
-    subtitle: 'Warming up on-device clarity engine',
-    extra: 'Almost ready'
-  });
+    if (signal.aborted) throw new DOMException('Cancelled', 'AbortError');
 
-  const tryProviders = hasWebGPU ? ['webgpu', 'wasm'] : ['wasm'];
-  let session = null;
-  let chosenProvider = 'wasm';
+    postProgress(jobId, {
+      stage: 'init',
+      percent: Math.min(82, Math.round(progressRange.start + progressRange.span)),
+      title: 'Preparing AI Studio...',
+      subtitle: 'Warming up on-device clarity engine',
+      extra: 'Almost ready'
+    });
 
-  for (const ep of tryProviders) {
-    try {
-      session = await ortRuntime.InferenceSession.create(modelBytes, {
-        executionProviders: [ep],
-        graphOptimizationLevel: 'all'
-      });
-      chosenProvider = ep;
-      break;
-    } catch (err) {
-      if (ep === 'webgpu') {
-        console.warn('[Clarix] Switching to compatible on-device engine:', err);
-      } else {
-        throw err;
+    const tryProviders = hasWebGPU ? ['webgpu', 'wasm'] : ['wasm'];
+    let session = null;
+    let chosenProvider = 'wasm';
+
+    for (const ep of tryProviders) {
+      try {
+        session = await ortRuntime.InferenceSession.create(modelBytes, {
+          executionProviders: [ep],
+          graphOptimizationLevel: 'all'
+        });
+        chosenProvider = ep;
+        break;
+      } catch (err) {
+        if (ep === 'webgpu') {
+          console.warn('[Clarix] Switching to compatible on-device engine:', err);
+        } else {
+          throw err;
+        }
       }
     }
-  }
 
-  if (!session) {
-    throw new Error('Could not start the on-device photo studio.');
-  }
+    if (!session) {
+      throw new Error('Could not start the on-device photo studio.');
+    }
 
-  const entry = { session, provider: chosenProvider, def: modelDef };
-  sessions.set(modelKey, entry);
-  return entry;
+    const entry = { session, provider: chosenProvider, def: modelDef };
+    sessions.set(modelKey, entry);
+    return entry;
+  })();
+
+  inFlightSessions.set(modelKey, loadPromise);
+  try {
+    return await loadPromise;
+  } finally {
+    inFlightSessions.delete(modelKey);
+  }
 }
 
 /**
@@ -589,83 +611,166 @@ async function handleFaceRestore(msg, signal) {
       const plane = 512 * 512;
       const outRGBA = new Uint8ClampedArray(plane * 4);
 
-      // Exact per-channel mean & standard deviation skin-tone matching in the inner face/neck core
-      // (blended at 85%) so the restored head never looks brighter, paler, or tinted vs neck & ears
-      let origSumR = 0, origSumG = 0, origSumB = 0;
-      let origSqR = 0, origSqG = 0, origSqB = 0;
-      let genSumR = 0, genSumG = 0, genSumB = 0;
-      let genSqR = 0, genSqG = 0, genSqB = 0;
-      let sampleCount = 0;
+      // Dual-Zone RGB mean & std-dev skin-tone matching:
+      // 1) Upper/mid Face Core (y = 100..280)
+      // 2) Chin / Jawline / Neck Transition Zone (y = 265..435)
+      // Plus a 16x16 smoothed low-frequency perimeter color lock so there is zero chin/neck separation seam.
+      const computeZoneStats = (yStart, yEnd, xStart, xEnd, cx, cy, rx, ry) => {
+        let oSR = 0, oSG = 0, oSB = 0, oQR = 0, oQG = 0, oQB = 0;
+        let gSR = 0, gSG = 0, gSB = 0, gQR = 0, gQG = 0, gQB = 0;
+        let cnt = 0;
+        for (let y = yStart; y < yEnd; y += 2) {
+          const dy = (y - cy) / ry;
+          for (let x = xStart; x < xEnd; x += 2) {
+            const dx = (x - cx) / rx;
+            if (dx * dx + dy * dy > 1.0) continue;
+            const i = y * 512 + x;
+            const p = i * 4;
+            const or = origBytes[p];
+            const og = origBytes[p + 1];
+            const ob = origBytes[p + 2];
+            const gr = (Math.max(-1.0, Math.min(1.0, outData[i])) + 1.0) * 127.5;
+            const gg = (Math.max(-1.0, Math.min(1.0, outData[plane + i])) + 1.0) * 127.5;
+            const gb = (Math.max(-1.0, Math.min(1.0, outData[2 * plane + i])) + 1.0) * 127.5;
 
-      for (let y = 96; y < 416; y += 2) {
-        const dy = (y - 256) / 168;
-        for (let x = 96; x < 416; x += 2) {
-          const dx = (x - 256) / 160;
-          if (dx * dx + dy * dy > 1.0) continue;
+            oSR += or; oSG += og; oSB += ob;
+            oQR += or * or; oQG += og * og; oQB += ob * ob;
+            gSR += gr; gSG += gg; gSB += gb;
+            gQR += gr * gr; gQG += gg * gg; gQB += gb * gb;
+            cnt++;
+          }
+        }
+        const inv = 1.0 / Math.max(1, cnt);
+        const oMR = oSR * inv, oMG = oSG * inv, oMB = oSB * inv;
+        const gMR = gSR * inv, gMG = gSG * inv, gMB = gSB * inv;
+        const oStdR = Math.sqrt(Math.max(1.0, oQR * inv - oMR * oMR));
+        const oStdG = Math.sqrt(Math.max(1.0, oQG * inv - oMG * oMG));
+        const oStdB = Math.sqrt(Math.max(1.0, oQB * inv - oMB * oMB));
+        const gStdR = Math.sqrt(Math.max(1.0, gQR * inv - gMR * gMR));
+        const gStdG = Math.sqrt(Math.max(1.0, gQG * inv - gMG * gMG));
+        const gStdB = Math.sqrt(Math.max(1.0, gQB * inv - gMB * gMB));
+        return {
+          oMR, oMG, oMB,
+          gMR, gMG, gMB,
+          sR: Math.max(0.75, Math.min(1.28, oStdR / Math.max(8.0, gStdR))),
+          sG: Math.max(0.75, Math.min(1.28, oStdG / Math.max(8.0, gStdG))),
+          sB: Math.max(0.75, Math.min(1.28, oStdB / Math.max(8.0, gStdB)))
+        };
+      };
 
-          const i = y * 512 + x;
+      const faceStats = computeZoneStats(96, 284, 128, 384, 256, 196, 128, 102);
+      const neckStats = computeZoneStats(260, 444, 128, 384, 256, 344, 134, 98);
+
+      const toneMatchWeight = 0.88;
+      const keepRawWeight = 1.0 - toneMatchWeight;
+      const detailBlend = 0.40;
+      const clampDetail = (d) => Math.max(-28, Math.min(28, d));
+
+      // First pass: apply row-interpolated Face Core <-> Chin/Neck Tone Transform and accumulate 16x16 cell deltas
+      const gridDim = 16;
+      const cellSize = 512 / gridDim; // 32px
+      const cellDiffR = new Float32Array(gridDim * gridDim);
+      const cellDiffG = new Float32Array(gridDim * gridDim);
+      const cellDiffB = new Float32Array(gridDim * gridDim);
+      const tempTone = new Float32Array(plane * 3);
+
+      for (let y = 0; y < 512; y++) {
+        // Smooth transition from Face Core (y <= 210) to Chin/Neck Zone (y >= 325)
+        const vRaw = Math.max(0.0, Math.min(1.0, (y - 210.0) / 115.0));
+        const vMix = vRaw * vRaw * (3.0 - 2.0 * vRaw);
+
+        const gMR = faceStats.gMR * (1.0 - vMix) + neckStats.gMR * vMix;
+        const gMG = faceStats.gMG * (1.0 - vMix) + neckStats.gMG * vMix;
+        const gMB = faceStats.gMB * (1.0 - vMix) + neckStats.gMB * vMix;
+        const oMR = faceStats.oMR * (1.0 - vMix) + neckStats.oMR * vMix;
+        const oMG = faceStats.oMG * (1.0 - vMix) + neckStats.oMG * vMix;
+        const oMB = faceStats.oMB * (1.0 - vMix) + neckStats.oMB * vMix;
+        const sR = faceStats.sR * (1.0 - vMix) + neckStats.sR * vMix;
+        const sG = faceStats.sG * (1.0 - vMix) + neckStats.sG * vMix;
+        const sB = faceStats.sB * (1.0 - vMix) + neckStats.sB * vMix;
+
+        const gy = y >> 5;
+        const rowOff = y * 512;
+
+        for (let x = 0; x < 512; x++) {
+          const i = rowOff + x;
           const p = i * 4;
-          const or = origBytes[p];
-          const og = origBytes[p + 1];
-          const ob = origBytes[p + 2];
           const gr = (Math.max(-1.0, Math.min(1.0, outData[i])) + 1.0) * 127.5;
           const gg = (Math.max(-1.0, Math.min(1.0, outData[plane + i])) + 1.0) * 127.5;
           const gb = (Math.max(-1.0, Math.min(1.0, outData[2 * plane + i])) + 1.0) * 127.5;
 
-          origSumR += or; origSumG += og; origSumB += ob;
-          origSqR += or * or; origSqG += og * og; origSqB += ob * ob;
-          genSumR += gr; genSumG += gg; genSumB += gb;
-          genSqR += gr * gr; genSqG += gg * gg; genSqB += gb * gb;
-          sampleCount++;
+          const tr = gr * keepRawWeight + ((gr - gMR) * sR + oMR) * toneMatchWeight;
+          const tg = gg * keepRawWeight + ((gg - gMG) * sG + oMG) * toneMatchWeight;
+          const tb = gb * keepRawWeight + ((gb - gMB) * sB + oMB) * toneMatchWeight;
+
+          const t3 = i * 3;
+          tempTone[t3] = tr;
+          tempTone[t3 + 1] = tg;
+          tempTone[t3 + 2] = tb;
+
+          const gIdx = gy * gridDim + (x >> 5);
+          cellDiffR[gIdx] += origBytes[p] - tr;
+          cellDiffG[gIdx] += origBytes[p + 1] - tg;
+          cellDiffB[gIdx] += origBytes[p + 2] - tb;
         }
       }
 
-      const invN = 1.0 / Math.max(1, sampleCount);
-      const origMeanR = origSumR * invN;
-      const origMeanG = origSumG * invN;
-      const origMeanB = origSumB * invN;
-      const genMeanR = genSumR * invN;
-      const genMeanG = genSumG * invN;
-      const genMeanB = genSumB * invN;
+      const invCellArea = 1.0 / (cellSize * cellSize);
+      for (let k = 0; k < gridDim * gridDim; k++) {
+        cellDiffR[k] = Math.max(-24.0, Math.min(24.0, cellDiffR[k] * invCellArea));
+        cellDiffG[k] = Math.max(-24.0, Math.min(24.0, cellDiffG[k] * invCellArea));
+        cellDiffB[k] = Math.max(-24.0, Math.min(24.0, cellDiffB[k] * invCellArea));
+      }
 
-      const origStdR = Math.sqrt(Math.max(1.0, origSqR * invN - origMeanR * origMeanR));
-      const origStdG = Math.sqrt(Math.max(1.0, origSqG * invN - origMeanG * origMeanG));
-      const origStdB = Math.sqrt(Math.max(1.0, origSqB * invN - origMeanB * origMeanB));
-      const genStdR = Math.sqrt(Math.max(1.0, genSqR * invN - genMeanR * genMeanR));
-      const genStdG = Math.sqrt(Math.max(1.0, genSqG * invN - genMeanG * genMeanG));
-      const genStdB = Math.sqrt(Math.max(1.0, genSqB * invN - genMeanB * genMeanB));
+      // Second pass: bilinearly blend low-frequency boundary residual across outer chin/neck/collar transition + add HF micro-texture
+      const half = 256.0;
+      const rx = half * 0.94;
+      for (let y = 0; y < 512; y++) {
+        const fy = Math.max(0.0, Math.min(gridDim - 1.001, (y + 0.5) / cellSize - 0.5));
+        const y0 = Math.floor(fy);
+        const y1 = Math.min(gridDim - 1, y0 + 1);
+        const wy = fy - y0;
 
-      const scaleR = Math.max(0.72, Math.min(1.32, origStdR / Math.max(8.0, genStdR)));
-      const scaleG = Math.max(0.72, Math.min(1.32, origStdG / Math.max(8.0, genStdG)));
-      const scaleB = Math.max(0.72, Math.min(1.32, origStdB / Math.max(8.0, genStdB)));
+        // Match asymmetric downward radius so residual fades cleanly across neck & collar
+        const dyRaw = y + 0.5 - 236.0;
+        const ry = dyRaw >= 0.0 ? half * 1.06 : half * 0.90;
+        const dySq = (dyRaw / ry) * (dyRaw / ry);
 
-      const toneMatchWeight = 0.85;
-      const keepRawWeight = 1.0 - toneMatchWeight;
-      const detailBlend = 0.42;
-      const clampDetail = (d) => Math.max(-28, Math.min(28, d));
+        const rowOff = y * 512;
+        for (let x = 0; x < 512; x++) {
+          const i = rowOff + x;
+          const p = i * 4;
+          const bIdx = i * 3;
 
-      for (let i = 0, p = 0, bIdx = 0; i < plane; i++, p += 4, bIdx += 3) {
-        const gr = (Math.max(-1.0, Math.min(1.0, outData[i])) + 1.0) * 127.5;
-        const gg = (Math.max(-1.0, Math.min(1.0, outData[plane + i])) + 1.0) * 127.5;
-        const gb = (Math.max(-1.0, Math.min(1.0, outData[2 * plane + i])) + 1.0) * 127.5;
+          const fx = Math.max(0.0, Math.min(gridDim - 1.001, (x + 0.5) / cellSize - 0.5));
+          const x0 = Math.floor(fx);
+          const x1 = Math.min(gridDim - 1, x0 + 1);
+          const wx = fx - x0;
 
-        // Per-channel mean + std-dev skin-tone transfer blended at 85%
-        const mr = (gr - genMeanR) * scaleR + origMeanR;
-        const mg = (gg - genMeanG) * scaleG + origMeanG;
-        const mb = (gb - genMeanB) * scaleB + origMeanB;
+          const c00 = y0 * gridDim + x0;
+          const c10 = y0 * gridDim + x1;
+          const c01 = y1 * gridDim + x0;
+          const c11 = y1 * gridDim + x1;
 
-        const tr = gr * keepRawWeight + mr * toneMatchWeight;
-        const tg = gg * keepRawWeight + mg * toneMatchWeight;
-        const tb = gb * keepRawWeight + mb * toneMatchWeight;
+          const dR = (cellDiffR[c00] * (1 - wx) + cellDiffR[c10] * wx) * (1 - wy) + (cellDiffR[c01] * (1 - wx) + cellDiffR[c11] * wx) * wy;
+          const dG = (cellDiffG[c00] * (1 - wx) + cellDiffG[c10] * wx) * (1 - wy) + (cellDiffG[c01] * (1 - wx) + cellDiffG[c11] * wx) * wy;
+          const dB = (cellDiffB[c00] * (1 - wx) + cellDiffB[c10] * wx) * (1 - wy) + (cellDiffB[c01] * (1 - wx) + cellDiffB[c11] * wx) * wy;
 
-        const hfR = clampDetail(origBytes[p] - blurredOrig[bIdx]) * detailBlend;
-        const hfG = clampDetail(origBytes[p + 1] - blurredOrig[bIdx + 1]) * detailBlend;
-        const hfB = clampDetail(origBytes[p + 2] - blurredOrig[bIdx + 2]) * detailBlend;
+          const dx = (x + 0.5 - half) / rx;
+          const r = Math.sqrt(dx * dx + dySq);
+          // Smooth ramp from 0.25 inside face core -> 0.85 along chin/neck/collar perimeter
+          const tPerim = Math.max(0.0, Math.min(1.0, (r - 0.36) / 0.56));
+          const perimWeight = 0.25 + 0.60 * (tPerim * tPerim * (3.0 - 2.0 * tPerim));
 
-        outRGBA[p] = Math.max(0, Math.min(255, Math.round(tr + hfR)));
-        outRGBA[p + 1] = Math.max(0, Math.min(255, Math.round(tg + hfG)));
-        outRGBA[p + 2] = Math.max(0, Math.min(255, Math.round(tb + hfB)));
-        outRGBA[p + 3] = 255;
+          const hfR = clampDetail(origBytes[p] - blurredOrig[bIdx]) * detailBlend;
+          const hfG = clampDetail(origBytes[p + 1] - blurredOrig[bIdx + 1]) * detailBlend;
+          const hfB = clampDetail(origBytes[p + 2] - blurredOrig[bIdx + 2]) * detailBlend;
+
+          outRGBA[p] = Math.max(0, Math.min(255, Math.round(tempTone[bIdx] + dR * perimWeight + hfR)));
+          outRGBA[p + 1] = Math.max(0, Math.min(255, Math.round(tempTone[bIdx + 1] + dG * perimWeight + hfG)));
+          outRGBA[p + 2] = Math.max(0, Math.min(255, Math.round(tempTone[bIdx + 2] + dB * perimWeight + hfB)));
+          outRGBA[p + 3] = 255;
+        }
       }
 
       restoredBuffers.push(outRGBA.buffer);

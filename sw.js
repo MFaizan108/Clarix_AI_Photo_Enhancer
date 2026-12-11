@@ -1,4 +1,4 @@
-const SHELL_CACHE = 'clarix-shell-v6';
+const SHELL_CACHE = 'clarix-shell-v7';
 const SHELL_ASSETS = [
   './',
   './index.html',

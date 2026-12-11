@@ -460,8 +460,8 @@ async function runEnhancement() {
     state.rawEnhancedCanvas = resultCanvas;
     state.hasEnhanced = true;
 
-    // Set balanced default strength (90% when face restored for crisp natural pores, 100% otherwise)
-    setStrength(faceRestored ? 90 : 100);
+    // Apply full 100% enhancement strength by default (face already uses natural 85% seamless blend)
+    setStrength(100);
 
     // Friendly notice if a very large photo was auto-resized for smooth on-device speed
     if (safetyInfo && safetyInfo.wasDownscaled) {

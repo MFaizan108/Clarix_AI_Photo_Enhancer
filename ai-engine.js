@@ -5,7 +5,7 @@
  * using zero-copy Transferable ArrayBuffers.
  */
 
-import { applySmartFrameClarityAndTone } from './filters.js';
+import { applySmartFrameClarityAndTone, upscaleCanvasLanczos2x } from './filters.js';
 
 const MODEL_CACHE_NAME = 'clarix-onnx-models-v1';
 
@@ -190,8 +190,20 @@ function drawCenteredSquareCrop(srcCanvas, box, targetCtx, targetSize = 512) {
   const dstY = intersectY - sy;
 
   if (copyW > 0 && copyH > 0) {
-    pctx.drawImage(srcCanvas, intersectX, intersectY, copyW, copyH, 0, 0, size, size);
+    // Replicate nearest border pixels outward cleanly so out-of-bounds margins never duplicate shoulders/background
     pctx.drawImage(srcCanvas, intersectX, intersectY, copyW, copyH, dstX, dstY, copyW, copyH);
+    if (dstX > 0) {
+      pctx.drawImage(srcCanvas, intersectX, intersectY, 1, copyH, 0, dstY, dstX, copyH);
+    }
+    if (dstX + copyW < size) {
+      pctx.drawImage(srcCanvas, intersectR - 1, intersectY, 1, copyH, dstX + copyW, dstY, size - (dstX + copyW), copyH);
+    }
+    if (dstY > 0) {
+      pctx.drawImage(padCanvas, 0, dstY, size, 1, 0, 0, size, dstY);
+    }
+    if (dstY + copyH < size) {
+      pctx.drawImage(padCanvas, 0, dstY + copyH - 1, size, 1, 0, dstY + copyH, size, size - (dstY + copyH));
+    }
   }
 
   targetCtx.clearRect(0, 0, targetSize, targetSize);
@@ -220,11 +232,11 @@ async function detectPortraitFaceBoxes(canvas, { requireHighConfidence = false }
       if (faces && faces.length > 0) {
         return faces.map((f) => {
           const b = f.boundingBox;
-          // Wide 1.75x crop shifted +12% downward covers full head, hair, ears, jaw & upper neck
+          // Wide 1.95x crop shifted +22% downward covers full head, hair, chin, neck & upper shirt collar
           const baseDim = Math.max(b.width, b.height);
-          const size = Math.round(baseDim * 1.75);
+          const size = Math.round(baseDim * 1.95);
           const cx = b.x + b.width * 0.5;
-          const cy = b.y + b.height * 0.5 + baseDim * 0.12;
+          const cy = b.y + b.height * 0.5 + baseDim * 0.22;
           return {
             x: Math.round(cx - size * 0.5),
             y: Math.round(cy - size * 0.5),
@@ -365,12 +377,12 @@ async function detectPortraitFaceBoxes(canvas, { requireHighConfidence = false }
 
   const minScoreThreshold = requireHighConfidence ? 0.24 : 0.16;
   if (bestBox && bestScore > minScoreThreshold) {
-    // Wide 1.75x crop shifted +12% downward covers full head, hair edges, ears, jawline & upper neck
+    // Wide 1.95x crop shifted +22% downward covers full head, hair, chin, neck & upper shirt collar
     const headDim = bestBox.size / scale;
-    const rawSize = headDim * 1.75;
-    const size = Math.round(Math.max(minDim * 0.36, Math.min(minDim * 0.94, rawSize)));
+    const rawSize = headDim * 1.95;
+    const size = Math.round(Math.max(minDim * 0.40, Math.min(Math.max(w, h) * 0.96, rawSize)));
     const cx = (bestBox.x + bestBox.size * 0.5) / scale;
-    const cy = (bestBox.y + bestBox.size * 0.5) / scale + headDim * 0.12;
+    const cy = (bestBox.y + bestBox.size * 0.5) / scale + headDim * 0.22;
     return [{
       x: Math.round(cx - size * 0.5),
       y: Math.round(cy - size * 0.5),
@@ -383,36 +395,42 @@ async function detectPortraitFaceBoxes(canvas, { requireHighConfidence = false }
     return [];
   }
 
-  const fallbackSize = Math.round(minDim * 0.78);
+  const fallbackSize = Math.round(minDim * 0.86);
   return [{
     x: Math.round((w - fallbackSize) * 0.5),
-    y: Math.round(Math.max(0, h * 0.10)),
+    y: Math.round(Math.max(0, h * 0.12)),
     size: fallbackSize,
     detectedByApi: false
   }];
 }
 
 /**
- * Applies a wide, mathematically smooth cubic ease-out radial/elliptical feather mask
- * directly to a 512x512 RGBA array:
- * - Inner solid core (radius <= 0.48): alpha = 255
- * - Smooth cubic ease-out transition (0.48 -> 0.98): alpha = 255 * (1 - t)^3
- * - Outer border (radius >= 0.98): alpha = 0 (zero visible cutout seam)
+ * Asymmetric vertical-downward feather mask for seamless head + chin + neck + collar blending:
+ * - Centered slightly upper-mid (y = 236) with extended downward radius (ryDown = 1.06 * half)
+ *   so the feather extends smoothly down across the neck & upper shirt collar.
+ * - Inner solid core (r <= 0.40): alpha = 255
+ * - Soft cosine + cubic falloff (0.40 -> 0.98): zero visible chin/jawline separation seam
  */
 function applyWideFeatheredAlpha(rgba, size = 512) {
   const half = size * 0.5;
-  const rx = half * 0.96;
-  const ry = half * 0.98;
-  const coreR = 0.48;
+  const cx = half;
+  const cy = size * 0.4609375; // 236px on 512px canvas
+  const rx = half * 0.94;
+  const ryUp = half * 0.90;
+  const ryDown = half * 1.06;
+  const coreR = 0.40;
   const edgeR = 0.98;
   const invSpan = 1.0 / (edgeR - coreR);
 
   for (let y = 0; y < size; y++) {
-    const dy = (y + 0.5 - half) / ry;
+    const dyRaw = y + 0.5 - cy;
+    const ry = dyRaw >= 0.0 ? ryDown : ryUp;
+    const dy = dyRaw / ry;
     const dySq = dy * dy;
     const rowOff = y * size * 4;
+
     for (let x = 0; x < size; x++) {
-      const dx = (x + 0.5 - half) / rx;
+      const dx = (x + 0.5 - cx) / rx;
       const r = Math.sqrt(dx * dx + dySq);
       let a;
       if (r <= coreR) {
@@ -421,8 +439,10 @@ function applyWideFeatheredAlpha(rgba, size = 512) {
         a = 0;
       } else {
         const t = (r - coreR) * invSpan;
+        const cosW = 0.5 * (1.0 + Math.cos(Math.PI * t));
         const u = 1.0 - t;
-        a = Math.round(255 * u * u * u);
+        const cubicW = u * u * u;
+        a = Math.round(255 * (0.65 * cosW + 0.35 * cubicW));
       }
       rgba[rowOff + x * 4 + 3] = a;
     }
@@ -633,46 +653,46 @@ export class ClarixAIEngine {
   }
 
   /**
-   * Default Auto Mode: Smart HD & Face Restore (Fast ~8-15s on CPU).
-   * 1) Caps internal super-resolution input to max 512px (single 512px tile desktop / 384px mobile)
-   *    and produces full crisp HD output directly (never wastes time doing 4x then shrinking to 2x).
-   * 2) Automatically restores portrait face(s) when confidently detected.
-   * 3) Applies full-frame multi-scale Sobel edge-aware clarity & micro-contrast across clothing,
-   *    ties, hair & mid-ground objects (protecting smooth backgrounds & restored faces), plus
-   *    automatic low-light / dark selfie tone recovery when luminance < 0.42.
+   * Default Auto Mode: Smart HD & Face Restore (~12-18s first run, ~2-5s on subsequent photos).
+   * - Portrait path (when a face is detected): skips slow tiled Real-ESRGAN and performs an instant
+   *   high-quality 2x Lanczos-3 upscale (<20ms), followed immediately by cached-session face restoration
+   *   (1.95x +22% downward crop, asymmetric neck feathering, 0.85 blend, dual-zone skin-tone matching)
+   *   and the full-frame 3-scale iterative deconvolution & local clarity pass + dark selfie tone recovery.
+   * - General non-face path: runs fast single-tile super-resolution + 3-scale clarity pass.
    */
   async runSmartEnhance(sourceCanvas, { enhanceFaces = true, onProgress, signal } = {}) {
     const mobile = isMobileOrLowMemory();
-    const smartMaxInput = 512;
-    const safe = prepareSafeInputCanvas(sourceCanvas, smartMaxInput);
+    const safe = prepareSafeInputCanvas(sourceCanvas, mobile ? 768 : 960);
 
     try {
-      // Detect if the photo contains a portrait face before choosing single-pass vs dual-pass progress
       const detectedBoxes = enhanceFaces
         ? await detectPortraitFaceBoxes(safe.canvas, { requireHighConfidence: true })
         : [];
       const shouldRestoreFace = enhanceFaces && detectedBoxes.length > 0;
 
-      // Step 1: Fast single-pass HD super-resolution (512px max input -> up to 2048px crisp HD directly!)
-      const hdRes = await this.runUpscale(safe.canvas, {
-        targetScale: 4,
-        maxSideOverride: smartMaxInput,
-        tileSizeOverride: mobile ? 384 : 512,
-        signal,
-        progressScale: shouldRestoreFace ? 0.50 : 0.90,
-        onProgress
-      });
-
-      const baseCanvas = hdRes.canvas;
+      let baseCanvas = null;
       let restoredFaceBoxes = [];
 
       if (shouldRestoreFace) {
+        if (signal?.aborted) throw new DOMException('Cancelled', 'AbortError');
+
+        onProgress?.({
+          stage: 'tiles',
+          percent: 14,
+          title: 'Sharpening & Enhancing Details...',
+          subtitle: 'Upscaling portrait clarity to 2× HD',
+          extra: 'Instant HD'
+        });
+
+        // Fast high-quality 2x Lanczos-3 / bicubic upscale (<20ms GPU) instead of slow Real-ESRGAN tiles
+        baseCanvas = upscaleCanvasLanczos2x(safe.canvas);
+
         if (signal?.aborted) {
           disposeCanvas(baseCanvas);
           throw new DOMException('Cancelled', 'AbortError');
         }
 
-        // Step 2: Scale detected face box(es) cleanly to the HD canvas & restore facial clarity
+        // Scale detected 1.95x/+22% face-neck box(es) cleanly to the 2x HD canvas
         const scaleX = baseCanvas.width / safe.safeWidth;
         const scaleY = baseCanvas.height / safe.safeHeight;
         const scaledBoxes = detectedBoxes.map((b) => ({
@@ -708,8 +728,8 @@ export class ClarixAIEngine {
           {
             type: 'faceRestore',
             crops: cropBuffers,
-            progressBase: 50,
-            progressSpan: 34
+            progressBase: 16,
+            progressSpan: 68
           },
           cropBuffers,
           { onProgress, signal }
@@ -728,13 +748,13 @@ export class ClarixAIEngine {
           for (let idx = 0; idx < workerRes.restoredBuffers.length; idx++) {
             const box = centeredBoxes[idx];
             const rgba = new Uint8ClampedArray(workerRes.restoredBuffers[idx]);
-            // Wide cubic ease-out radial/elliptical feather (solid core 0.48 -> 0.0 at 0.98)
+            // Asymmetric vertical-downward cosine/cubic feather across chin, neck & collar
             applyWideFeatheredAlpha(rgba, 512);
             restoredCtx.putImageData(new ImageData(rgba, 512, 512), 0, 0);
 
             baseCtx.save();
-            // Natural 0.78 blend over crisp HD base keeps skin texture seamless with neck & ears
-            baseCtx.globalAlpha = 0.78;
+            // Seamless 0.85 blend weight over Lanczos 2x base
+            baseCtx.globalAlpha = 0.85;
             baseCtx.imageSmoothingEnabled = true;
             baseCtx.imageSmoothingQuality = 'high';
             baseCtx.drawImage(restoredCanvas, 0, 0, 512, 512, box.x, box.y, box.size, box.size);
@@ -743,6 +763,18 @@ export class ClarixAIEngine {
         } finally {
           disposeCanvas(restoredCanvas);
         }
+      } else {
+        // Non-portrait general scene: fast single-tile super-resolution (max 512px input)
+        const smartSceneMax = 512;
+        const hdRes = await this.runUpscale(safe.canvas, {
+          targetScale: 4,
+          maxSideOverride: smartSceneMax,
+          tileSizeOverride: mobile ? 384 : 512,
+          signal,
+          progressScale: 0.90,
+          onProgress
+        });
+        baseCanvas = hdRes.canvas;
       }
 
       if (signal?.aborted) {
@@ -750,12 +782,12 @@ export class ClarixAIEngine {
         throw new DOMException('Cancelled', 'AbortError');
       }
 
-      // Step 3: Full-frame multi-scale edge-aware clarity (clothing, edges, mid-ground) + auto dark-selfie recovery
+      // Full-frame 3-Scale Iterative Deconvolution & Local Clarity + Dark Selfie Tone Recovery
       onProgress?.({
         stage: 'finalize',
         percent: 94,
         title: 'Finalizing HD Photo...',
-        subtitle: 'Sharpening full-frame details and balancing lighting',
+        subtitle: 'Deblurring clothing, details, and balancing lighting',
         extra: 'Almost done'
       });
 
@@ -774,7 +806,6 @@ export class ClarixAIEngine {
         extra: 'Complete'
       });
 
-      // Only report optimization downscale if final output is smaller than original photo
       const finalSmallerThanOriginal =
         finalCanvas.width < sourceCanvas.width || finalCanvas.height < sourceCanvas.height;
 
@@ -878,7 +909,7 @@ export class ClarixAIEngine {
           restoredCtx.putImageData(new ImageData(rgba, 512, 512), 0, 0);
 
           baseCtx.save();
-          baseCtx.globalAlpha = 0.78;
+          baseCtx.globalAlpha = 0.85;
           baseCtx.imageSmoothingEnabled = true;
           baseCtx.imageSmoothingQuality = 'high';
           baseCtx.drawImage(restoredCanvas, 0, 0, 512, 512, box.x, box.y, box.size, box.size);
@@ -888,16 +919,22 @@ export class ClarixAIEngine {
         disposeCanvas(restoredCanvas);
       }
 
+      const polished = applySmartFrameClarityAndTone(baseCanvas, {
+        faceBoxes: centeredBoxes
+      });
+      disposeCanvas(baseCanvas);
+      const finalCanvas = polished.canvas;
+
       onProgress?.({
         stage: 'done',
         percent: 100,
         title: 'Finalizing HD Photo...',
-        subtitle: `${baseCanvas.width}×${baseCanvas.height}px portrait ready`,
+        subtitle: `${finalCanvas.width}×${finalCanvas.height}px portrait ready`,
         extra: 'Complete'
       });
 
       return {
-        canvas: baseCanvas,
+        canvas: finalCanvas,
         provider: this.activeProvider,
         safetyInfo: safe
       };
