@@ -232,11 +232,11 @@ async function detectPortraitFaceBoxes(canvas, { requireHighConfidence = false }
       if (faces && faces.length > 0) {
         return faces.map((f) => {
           const b = f.boundingBox;
-          // Standard centered head crop (1.42x padding with +4% slight chin allowance) for peak GFPGAN sharpness
+          // Shifted slightly upward (-4%) with 1.55x padding so full forehead and hair top stay in sharp GFPGAN core
           const baseDim = Math.max(b.width, b.height);
-          const size = Math.round(baseDim * 1.42);
+          const size = Math.round(baseDim * 1.55);
           const cx = b.x + b.width * 0.5;
-          const cy = b.y + b.height * 0.5 + baseDim * 0.04;
+          const cy = b.y + b.height * 0.5 - baseDim * 0.04;
           return {
             x: Math.round(cx - size * 0.5),
             y: Math.round(cy - size * 0.5),
@@ -377,12 +377,12 @@ async function detectPortraitFaceBoxes(canvas, { requireHighConfidence = false }
 
   const minScoreThreshold = requireHighConfidence ? 0.24 : 0.16;
   if (bestBox && bestScore > minScoreThreshold) {
-    // Standard centered head crop (1.42x padding with +4% slight chin allowance)
+    // Shifted slightly upward (-4%) with 1.55x padding so full forehead and hair top stay in sharp GFPGAN core
     const headDim = bestBox.size / scale;
-    const rawSize = headDim * 1.42;
-    const size = Math.round(Math.max(minDim * 0.28, Math.min(minDim * 0.85, rawSize)));
+    const rawSize = headDim * 1.55;
+    const size = Math.round(Math.max(minDim * 0.30, Math.min(minDim * 0.88, rawSize)));
     const cx = (bestBox.x + bestBox.size * 0.5) / scale;
-    const cy = (bestBox.y + bestBox.size * 0.5) / scale + headDim * 0.04;
+    const cy = (bestBox.y + bestBox.size * 0.5) / scale - headDim * 0.04;
     return [{
       x: Math.round(cx - size * 0.5),
       y: Math.round(cy - size * 0.5),
@@ -395,10 +395,10 @@ async function detectPortraitFaceBoxes(canvas, { requireHighConfidence = false }
     return [];
   }
 
-  const fallbackSize = Math.round(minDim * 0.65);
+  const fallbackSize = Math.round(minDim * 0.70);
   return [{
     x: Math.round((w - fallbackSize) * 0.5),
-    y: Math.round(Math.max(0, (h - fallbackSize) * 0.30)),
+    y: Math.round(Math.max(0, (h - fallbackSize) * 0.25)),
     size: fallbackSize,
     detectedByApi: false
   }];
@@ -571,7 +571,15 @@ export class ClarixAIEngine {
    */
   async runUpscale(
     sourceCanvas,
-    { targetScale = 4, onProgress, signal, progressScale = 1.0, maxSideOverride = null, tileSizeOverride = null } = {}
+    {
+      targetScale = 4,
+      onProgress,
+      signal,
+      progressScale = 1.0,
+      maxSideOverride = null,
+      tileSizeOverride = null,
+      overlapOverride = null
+    } = {}
   ) {
     const mobile = isMobileOrLowMemory();
     const safe = prepareSafeInputCanvas(sourceCanvas, maxSideOverride || (mobile ? 768 : 1024));
@@ -592,6 +600,7 @@ export class ClarixAIEngine {
           mobile,
           progressScale,
           tileSizeOverride,
+          overlapOverride,
           rgbaBuffer: rgbaCopy.buffer
         },
         [rgbaCopy.buffer],
@@ -645,17 +654,17 @@ export class ClarixAIEngine {
   }
 
   /**
-   * Default Auto Mode: Smart HD & Face Restore (~12-18s on first run).
-   * 1) Always runs fast single-tile Real-ESRGAN (`realesr-general-x4v3`) on the full image
-   *    (capped at 448px longest side so step=488 processes in 1 single tile) to genuinely
-   *    deblur & reconstruct suits, ties, collars, clothing, and background details.
-   * 2) When a portrait face is detected, runs GFPGAN v1.4 on a clean standard centered head crop
-   *    (1.42x padding, +4% chin allowance) and composites onto the Real-ESRGAN frame using a
-   *    smooth elliptical feather (r <= 0.55 solid core -> 0.0 at r = 0.96, 0.85 blend).
-   * 3) Finishes with clean single-pass subtle edge-aware clarity + dark-selfie tone recovery.
+   * Default Auto Mode: Smart HD & Face Restore.
+   * 1) Always runs tiled Real-ESRGAN (`realesr-general-x4v3`) on the full image
+   *    (capped at 800px longest side with 512px tiles & 32px overlap) so medium photos
+   *    run at full native resolution to deblur & reconstruct suits, ties, collars, and details.
+   * 2) When a portrait face is detected, runs GFPGAN v1.4 on an upward-adjusted head crop
+   *    (1.55x padding, -4% vertical shift) so the full forehead and hair top stay in the sharp
+   *    core, and composites onto the Real-ESRGAN frame using a smooth elliptical feather.
+   * 3) Finishes with dual-radius edge-aware clarity + edge-preserving contrast + dark-selfie recovery.
    */
   async runSmartEnhance(sourceCanvas, { enhanceFaces = true, onProgress, signal } = {}) {
-    const smartMaxInput = 448;
+    const smartMaxInput = 800;
     const safe = prepareSafeInputCanvas(sourceCanvas, smartMaxInput);
 
     try {
@@ -664,11 +673,12 @@ export class ClarixAIEngine {
         : [];
       const shouldRestoreFace = enhanceFaces && detectedBoxes.length > 0;
 
-      // Step 1: Single-tile Real-ESRGAN full-frame AI super-resolution (448px max side, 512px tile -> 1 tile)
+      // Step 1: Real-ESRGAN full-frame AI super-resolution (up to 800px native side, 512px tile, 32px overlap)
       const hdRes = await this.runUpscale(safe.canvas, {
         targetScale: 4,
         maxSideOverride: smartMaxInput,
         tileSizeOverride: 512,
+        overlapOverride: 32,
         signal,
         progressScale: shouldRestoreFace ? 0.50 : 0.92,
         onProgress

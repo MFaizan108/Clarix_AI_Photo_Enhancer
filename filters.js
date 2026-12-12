@@ -440,8 +440,8 @@ export function runInstantColorEnhance(sourceCanvas, presetKey = 'studio') {
 }
 
 // ============================================================================
-// Clean Single-Pass Edge-Aware Clarity (1.2px, 0.38) + Dark Selfie Recovery
-// Zero halos around hair/shoulders, smooth highlight roll-off above 0.85.
+// Dual-Radius Edge-Aware Clarity (0.85px @ 0.55 + 2.2px @ 0.25) + 1.06 Contrast
+// Sharpens suit lapels, collars, and ties without halos, + Dark Selfie Recovery
 // ============================================================================
 
 const CLARITY_FRAG_SHADER = `
@@ -463,6 +463,20 @@ const CLARITY_FRAG_SHADER = `
     vec2 d = (uv - box.xy) / box.zw;
     float r = length(d);
     return 1.0 - smoothstep(0.50, 1.05, r);
+  }
+
+  vec3 sampleBlur(vec2 r) {
+    return (
+      texture2D(uTex, vUv).rgb * 4.0 +
+      texture2D(uTex, clamp(vUv + vec2(-r.x, 0.0), 0.0, 1.0)).rgb * 2.0 +
+      texture2D(uTex, clamp(vUv + vec2( r.x, 0.0), 0.0, 1.0)).rgb * 2.0 +
+      texture2D(uTex, clamp(vUv + vec2(0.0, -r.y), 0.0, 1.0)).rgb * 2.0 +
+      texture2D(uTex, clamp(vUv + vec2(0.0,  r.y), 0.0, 1.0)).rgb * 2.0 +
+      texture2D(uTex, clamp(vUv + vec2(-r.x, -r.y), 0.0, 1.0)).rgb +
+      texture2D(uTex, clamp(vUv + vec2( r.x, -r.y), 0.0, 1.0)).rgb +
+      texture2D(uTex, clamp(vUv + vec2(-r.x,  r.y), 0.0, 1.0)).rgb +
+      texture2D(uTex, clamp(vUv + vec2( r.x,  r.y), 0.0, 1.0)).rgb
+    ) / 16.0;
   }
 
   vec3 compressHighlights(vec3 c) {
@@ -495,32 +509,21 @@ const CLARITY_FRAG_SHADER = `
     float gy = -tl - 2.0 * tc - tr + bl + 2.0 * bc + br;
     float edgeMask = smoothstep(0.025, 0.14, sqrt(gx * gx + gy * gy));
 
-    // 2. Single-pass subtle edge-aware unsharp clarity (radius 1.2px, moderate strength 0.38)
-    vec2 r1 = uTexel * 1.2;
-    vec3 blur = (
-      center * 4.0 +
-      texture2D(uTex, clamp(vUv + vec2(-r1.x, 0.0), 0.0, 1.0)).rgb * 2.0 +
-      texture2D(uTex, clamp(vUv + vec2( r1.x, 0.0), 0.0, 1.0)).rgb * 2.0 +
-      texture2D(uTex, clamp(vUv + vec2(0.0, -r1.y), 0.0, 1.0)).rgb * 2.0 +
-      texture2D(uTex, clamp(vUv + vec2(0.0,  r1.y), 0.0, 1.0)).rgb * 2.0 +
-      texture2D(uTex, clamp(vUv + vec2(-r1.x, -r1.y), 0.0, 1.0)).rgb +
-      texture2D(uTex, clamp(vUv + vec2( r1.x, -r1.y), 0.0, 1.0)).rgb +
-      texture2D(uTex, clamp(vUv + vec2(-r1.x,  r1.y), 0.0, 1.0)).rgb +
-      texture2D(uTex, clamp(vUv + vec2( r1.x,  r1.y), 0.0, 1.0)).rgb
-    ) / 16.0;
+    // 2. Crisp dual-radius edge-aware unsharp mask: fine 0.85px (0.55) + medium 2.2px (0.25)
+    vec3 blurFine = sampleBlur(uTexel * 0.85);
+    vec3 blurMed  = sampleBlur(uTexel * 2.2);
 
-    // Gentle attenuation inside already-restored face while keeping Real-ESRGAN clothing crisp
     float nonFaceGain = mix(1.0, 0.35, fMask);
     float hiDamp = 1.0 - smoothstep(0.75, 0.95, cLuma);
 
-    vec3 detail = clamp(center - blur, vec3(-0.08), vec3(0.08));
-    vec3 posDetail = max(detail, vec3(0.0)) * hiDamp;
-    vec3 negDetail = min(detail, vec3(0.0));
-    float amount = 0.38 * edgeMask * nonFaceGain;
+    vec3 dFine = clamp(center - blurFine, vec3(-0.09), vec3(0.09));
+    vec3 dMed  = clamp(center - blurMed, vec3(-0.07), vec3(0.07));
+    vec3 fineSharp = (max(dFine, vec3(0.0)) * hiDamp + min(dFine, vec3(0.0))) * (0.55 * edgeMask * nonFaceGain);
+    vec3 medSharp  = (max(dMed,  vec3(0.0)) * hiDamp + min(dMed,  vec3(0.0))) * (0.25 * edgeMask * nonFaceGain);
 
-    vec3 col = clamp(center + (posDetail + negDetail) * amount, 0.0, 1.0);
+    vec3 col = clamp(center + fineSharp + medSharp, 0.0, 1.0);
 
-    // 3. Automatic Dark-Selfie Luminance Recovery (<0.42 luma) with soft highlight roll-off (>0.85)
+    // 3. Automatic Dark-Selfie Luminance Recovery (<0.42 luma)
     if (uAutoLift > 0.005) {
       float y = max(0.0005, luma(col));
       float gammaExp = 1.0 - uAutoLift * 0.34;
@@ -533,6 +536,10 @@ const CLARITY_FRAG_SHADER = `
       float avg = (col.r + col.g + col.b) / 3.0;
       col = mix(vec3(avg), col, 1.0 + uAutoLift * 0.08);
     }
+
+    // 4. Subtle edge-preserving contrast boost (1.06) for defined lapels, collars & ties
+    float contrastBoost = 1.0 + 0.06 * (0.20 + 0.80 * edgeMask) * nonFaceGain;
+    col = clamp((col - 0.5) * contrastBoost + 0.5, 0.0, 1.0);
 
     col = clamp(compressHighlights(max(col, vec3(0.0))), 0.0, 1.0);
     gl_FragColor = vec4(col, 1.0);
@@ -597,7 +604,7 @@ function computeDarkSelfieLift(canvas, faceBoxes = []) {
 
 function packFaceUniform(box, width, height) {
   if (!box || width <= 0 || height <= 0) return [0, 0, 0, 0];
-  // Centered on standard 1.42x (+4%) head crop
+  // Centered on 1.55x (-4%) head crop
   const cx = (box.x + box.size * 0.50) / width;
   const cy = (box.y + box.size * 0.48) / height;
   const rx = (box.size * 0.36) / width;
@@ -704,6 +711,22 @@ function runClarityCanvas2DFallback(sourceCanvas, faceBoxes, autoLift) {
 
   const gammaExp = 1.0 - autoLift * 0.34;
   const clampD = (v, lim) => Math.max(-lim, Math.min(lim, v));
+  const sampleBlur9 = (x, y, rad) => {
+    const x0 = Math.max(0, x - rad), x1 = Math.min(w - 1, x + rad);
+    const y0 = Math.max(0, y - rad) * w, y1 = Math.min(h - 1, y + rad) * w;
+    const yc = y * w;
+    const c = (yc + x) * 4;
+    const l = (yc + x0) * 4, r = (yc + x1) * 4;
+    const t = (y0 + x) * 4, b = (y1 + x) * 4;
+    const tl = (y0 + x0) * 4, tr = (y0 + x1) * 4;
+    const bl = (y1 + x0) * 4, br = (y1 + x1) * 4;
+    const inv = 1 / 4080; // 16 * 255
+    return [
+      (src[c] * 4 + (src[l] + src[r] + src[t] + src[b]) * 2 + src[tl] + src[tr] + src[bl] + src[br]) * inv,
+      (src[c + 1] * 4 + (src[l + 1] + src[r + 1] + src[t + 1] + src[b + 1]) * 2 + src[tl + 1] + src[tr + 1] + src[bl + 1] + src[br + 1]) * inv,
+      (src[c + 2] * 4 + (src[l + 2] + src[r + 2] + src[t + 2] + src[b + 2]) * 2 + src[tl + 2] + src[tr + 2] + src[bl + 2] + src[br + 2]) * inv
+    ];
+  };
 
   for (let y = 0; y < h; y++) {
     const yCurr = y * w;
@@ -741,18 +764,18 @@ function runClarityCanvas2DFallback(sourceCanvas, faceBoxes, autoLift) {
       const gt = Math.max(0, Math.min(1, (grad - 0.025) / 0.115));
       const edgeMask = gt * gt * (3.0 - 2.0 * gt);
 
-      const blurR = (src[iL] + src[iR] + src[iT] + src[iB]) / 1020;
-      const blurG = (src[iL + 1] + src[iR + 1] + src[iT + 1] + src[iB + 1]) / 1020;
-      const blurB = (src[iL + 2] + src[iR + 2] + src[iT + 2] + src[iB + 2]) / 1020;
+      const blurFine = sampleBlur9(x, y, 1);
+      const blurMed = sampleBlur9(x, y, 2);
 
       const nonFaceGain = 1.0 - fMask * 0.65;
       const hiDamp = Math.max(0, Math.min(1, 1 - (cLuma - 0.75) / 0.20));
-      const amount = 0.38 * edgeMask * nonFaceGain;
+      const fineAmt = 0.55 * edgeMask * nonFaceGain;
+      const medAmt = 0.25 * edgeMask * nonFaceGain;
 
-      const applyD = (d) => (d > 0 ? d * hiDamp : d) * amount;
-      let outR = Math.max(0, Math.min(1, r + applyD(clampD(r - blurR, 0.08))));
-      let outG = Math.max(0, Math.min(1, g + applyD(clampD(g - blurG, 0.08))));
-      let outB = Math.max(0, Math.min(1, b + applyD(clampD(b - blurB, 0.08))));
+      const applyD = (d, amt) => (d > 0 ? d * hiDamp : d) * amt;
+      let outR = Math.max(0, Math.min(1, r + applyD(clampD(r - blurFine[0], 0.09), fineAmt) + applyD(clampD(r - blurMed[0], 0.07), medAmt)));
+      let outG = Math.max(0, Math.min(1, g + applyD(clampD(g - blurFine[1], 0.09), fineAmt) + applyD(clampD(g - blurMed[1], 0.07), medAmt)));
+      let outB = Math.max(0, Math.min(1, b + applyD(clampD(b - blurFine[2], 0.09), fineAmt) + applyD(clampD(b - blurMed[2], 0.07), medAmt)));
 
       if (autoLift > 0.005) {
         const yVal = Math.max(0.0005, 0.2126 * outR + 0.7152 * outG + 0.0722 * outB);
@@ -762,6 +785,11 @@ function runClarityCanvas2DFallback(sourceCanvas, faceBoxes, autoLift) {
         outG *= sc;
         outB *= sc;
       }
+
+      const contrastBoost = 1.0 + 0.06 * (0.20 + 0.80 * edgeMask) * nonFaceGain;
+      outR = Math.max(0, Math.min(1, (outR - 0.5) * contrastBoost + 0.5));
+      outG = Math.max(0, Math.min(1, (outG - 0.5) * contrastBoost + 0.5));
+      outB = Math.max(0, Math.min(1, (outB - 0.5) * contrastBoost + 0.5));
 
       dst[idx] = Math.round(softCompressHighlight(outR) * 255);
       dst[idx + 1] = Math.round(softCompressHighlight(outG) * 255);
@@ -775,8 +803,8 @@ function runClarityCanvas2DFallback(sourceCanvas, faceBoxes, autoLift) {
 }
 
 /**
- * Clean single-pass subtle edge-aware unsharp clarity (radius 1.2px, strength 0.38)
- * + automatic dark-selfie luminance recovery (<0.42 luma) with soft highlight roll-off (>0.85).
+ * Dual-radius edge-aware unsharp clarity (0.85px @ 0.55 + 2.2px @ 0.25) with subtle
+ * edge-preserving contrast boost (1.06) + automatic dark-selfie recovery (<0.42 luma).
  */
 export function applySmartFrameClarityAndTone(sourceCanvas, { faceBoxes = [] } = {}) {
   const toneStats = computeDarkSelfieLift(sourceCanvas, faceBoxes);

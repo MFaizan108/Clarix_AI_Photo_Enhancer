@@ -402,7 +402,8 @@ async function handleUpscale(msg, signal) {
     mobile,
     rgbaBuffer,
     progressScale = 1.0,
-    tileSizeOverride = null
+    tileSizeOverride = null,
+    overlapOverride = null
   } = msg;
   const srcData = new Uint8ClampedArray(rgbaBuffer);
 
@@ -416,9 +417,9 @@ async function handleUpscale(msg, signal) {
   const outputName = session.outputNames[0];
   const modelScale = 4;
 
-  // Fast adaptive tile sizing: 512px desktop / 384px mobile (single-tile for Smart HD 512px inputs!)
+  // Fast adaptive tile sizing: 512px desktop / 384px mobile, configurable overlap (default 12px, 32px for Smart HD)
   const baseTileSize = tileSizeOverride || (mobile ? 384 : 512);
-  const overlap = 12;
+  const overlap = Number.isFinite(overlapOverride) ? overlapOverride : 12;
   const step = Math.max(64, baseTileSize - overlap * 2);
 
   const cols = Math.max(1, Math.ceil(inW / step));
