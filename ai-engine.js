@@ -10,11 +10,11 @@ import { applySmartFrameClarityAndTone } from './filters.js';
 const MODEL_CACHE_NAME = 'clarix-onnx-models-v1';
 
 /**
- * Optional high-precision Python AI server base URL (e.g. 'https://clarix.duckdns.org').
- * Leave '' to run 100% on-device in the browser unless overridden via
- * `window.CLARIX_SERVER_URL`, `localStorage.getItem('clarix_server_url')`, or hosted on DuckDNS.
+ * Optional high-precision Python AI server base URL (primary: 'https://clarix.faizansoft.site').
+ * Can be overridden via `window.CLARIX_SERVER_URL` or `localStorage.getItem('clarix_server_url')`,
+ * and auto-detects when hosted on `faizansoft.site` or `duckdns.org`.
  */
-export const CLARIX_API_BASE = 'https://clarix-ai-photo-enhancer.duckdns.org';
+export const CLARIX_API_BASE = 'https://clarix.faizansoft.site';
 
 export function getServerBaseUrl() {
   const candidates = [];
@@ -29,15 +29,15 @@ export function getServerBaseUrl() {
       // Storage unavailable in restricted browsing modes
     }
   }
+
+  if (typeof location !== 'undefined' && /(^|\.)(faizansoft\.site|duckdns\.org)$/i.test(location.hostname || '')) {
+    candidates.push(location.origin);
+  }
   candidates.push(CLARIX_API_BASE);
 
   for (const raw of candidates) {
     const cleaned = String(raw || '').trim().replace(/\/+$/, '');
     if (cleaned) return cleaned;
-  }
-
-  if (typeof location !== 'undefined' && /\.duckdns\.org$/i.test(location.hostname || '')) {
-    return location.origin.replace(/\/+$/, '');
   }
   return '';
 }
