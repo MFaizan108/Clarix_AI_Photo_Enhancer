@@ -440,494 +440,22 @@ export function runInstantColorEnhance(sourceCanvas, presetKey = 'studio') {
 }
 
 // ============================================================================
-// Native-Resolution 5-Iteration Separable Richardson-Lucy Blind Deblurring
-// + Crisp 2x Catmull-Rom Bicubic Upscaler (GPU WebGL < 60ms + Canvas2D CPU fallback)
-// Removes optical camera defocus blur and restores crisp suit lapels, collars,
-// tie patterns, fabric folds, and hair strands without waxy AI over-smoothing.
-// ============================================================================
-
-const FLIP_VERT_SHADER = `
-  attribute vec2 aPos;
-  varying vec2 vUv;
-  void main() {
-    vUv = aPos * 0.5 + 0.5;
-    gl_Position = vec4(aPos, 0.0, 1.0);
-  }
-`;
-
-// Exact 9-tap 1D separable Gaussian PSF (sigma = 1.50px, zero skipped pixels)
-const RL_BLUR_FRAG = `
-  precision highp float;
-  uniform sampler2D uTex;
-  uniform vec2 uDir;
-  varying vec2 vUv;
-  void main() {
-    vec3 sum = texture2D(uTex, vUv).rgb * 0.265962;
-    sum += (texture2D(uTex, clamp(vUv + uDir * 1.0, 0.0, 1.0)).rgb + texture2D(uTex, clamp(vUv - uDir * 1.0, 0.0, 1.0)).rgb) * 0.212965;
-    sum += (texture2D(uTex, clamp(vUv + uDir * 2.0, 0.0, 1.0)).rgb + texture2D(uTex, clamp(vUv - uDir * 2.0, 0.0, 1.0)).rgb) * 0.109340;
-    sum += (texture2D(uTex, clamp(vUv + uDir * 3.0, 0.0, 1.0)).rgb + texture2D(uTex, clamp(vUv - uDir * 3.0, 0.0, 1.0)).rgb) * 0.035994;
-    sum += (texture2D(uTex, clamp(vUv + uDir * 4.0, 0.0, 1.0)).rgb + texture2D(uTex, clamp(vUv - uDir * 4.0, 0.0, 1.0)).rgb) * 0.008720;
-    gl_FragColor = vec4(sum, 1.0);
-  }
-`;
-
-// Bounded multiplicative RL ratio: observed / blurEst, scaled by 0.5 to fit [0, 1] FBO cleanly
-const RL_RATIO_FRAG = `
-  precision highp float;
-  uniform sampler2D uObs;
-  uniform sampler2D uBlur;
-  varying vec2 vUv;
-  void main() {
-    vec3 obs = texture2D(uObs, vUv).rgb;
-    vec3 blur = texture2D(uBlur, vUv).rgb;
-    vec3 ratio = clamp((obs + vec3(0.015)) / (blur + vec3(0.015)), vec3(0.55), vec3(1.85));
-    gl_FragColor = vec4(ratio * 0.5, 1.0);
-  }
-`;
-
-// Edge-gated & highlight-protected RL multiplicative update
-const RL_UPDATE_FRAG = `
-  precision highp float;
-  uniform sampler2D uEst;
-  uniform sampler2D uObs;
-  uniform sampler2D uCorr;
-  uniform vec2 uTexel;
-  uniform float uDamp;
-  varying vec2 vUv;
-
-  float luma(vec3 c) {
-    return dot(c, vec3(0.2126, 0.7152, 0.0722));
-  }
-
-  void main() {
-    vec3 est = texture2D(uEst, vUv).rgb;
-    vec3 corr = texture2D(uCorr, vUv).rgb * 2.0;
-
-    // 3x3 Sobel gradient on observed image keeps smooth bokeh noise-free while deblurring fabric & edges
-    float tl = luma(texture2D(uObs, clamp(vUv + vec2(-1.0, -1.0) * uTexel, 0.0, 1.0)).rgb);
-    float tc = luma(texture2D(uObs, clamp(vUv + vec2( 0.0, -1.0) * uTexel, 0.0, 1.0)).rgb);
-    float tr = luma(texture2D(uObs, clamp(vUv + vec2( 1.0, -1.0) * uTexel, 0.0, 1.0)).rgb);
-    float ml = luma(texture2D(uObs, clamp(vUv + vec2(-1.0,  0.0) * uTexel, 0.0, 1.0)).rgb);
-    float mr = luma(texture2D(uObs, clamp(vUv + vec2( 1.0,  0.0) * uTexel, 0.0, 1.0)).rgb);
-    float bl = luma(texture2D(uObs, clamp(vUv + vec2(-1.0,  1.0) * uTexel, 0.0, 1.0)).rgb);
-    float bc = luma(texture2D(uObs, clamp(vUv + vec2( 0.0,  1.0) * uTexel, 0.0, 1.0)).rgb);
-    float br = luma(texture2D(uObs, clamp(vUv + vec2( 1.0,  1.0) * uTexel, 0.0, 1.0)).rgb);
-    float gx = -tl - 2.0 * ml - bl + tr + 2.0 * mr + br;
-    float gy = -tl - 2.0 * tc - tr + bl + 2.0 * bc + br;
-    float edgeMask = smoothstep(0.012, 0.095, sqrt(gx * gx + gy * gy));
-
-    float em = 0.18 + 0.82 * edgeMask;
-    float hiDamp = 1.0 - smoothstep(0.76, 0.96, luma(est)) * 0.55;
-    vec3 mul = vec3(1.0) + (corr - vec3(1.0)) * (uDamp * em * hiDamp);
-    gl_FragColor = vec4(clamp(est * mul, 0.0, 1.0), 1.0);
-  }
-`;
-
-// Crisp 4x4 Catmull-Rom bicubic upscaler (preserves diagonal edges & fine patterns with zero aliasing)
-const CATMULL_UPSCALER_FRAG = `
-  precision highp float;
-  uniform sampler2D uTex;
-  uniform vec2 uSrcSize;
-  varying vec2 vUv;
-
-  vec4 cubicWeights(float f) {
-    float f2 = f * f;
-    float f3 = f2 * f;
-    return vec4(
-      -0.5 * f3 + f2 - 0.5 * f,
-       1.5 * f3 - 2.5 * f2 + 1.0,
-      -1.5 * f3 + 2.0 * f2 + 0.5 * f,
-       0.5 * f3 - 0.5 * f2
-    );
-  }
-
-  void main() {
-    vec2 pos = vUv * uSrcSize - vec2(0.5);
-    vec2 base = floor(pos);
-    vec2 f = pos - base;
-    vec4 wx = cubicWeights(f.x);
-    vec4 wy = cubicWeights(f.y);
-    vec2 inv = 1.0 / uSrcSize;
-
-    vec3 col = vec3(0.0);
-    for (int j = -1; j <= 2; j++) {
-      float yW = j == -1 ? wy.x : (j == 0 ? wy.y : (j == 1 ? wy.z : wy.w));
-      vec3 rowSum = vec3(0.0);
-      for (int i = -1; i <= 2; i++) {
-        float xW = i == -1 ? wx.x : (i == 0 ? wx.y : (i == 1 ? wx.z : wx.w));
-        vec2 uv = clamp((base + vec2(float(i), float(j)) + vec2(0.5)) * inv, 0.0, 1.0);
-        rowSum += texture2D(uTex, uv).rgb * xW;
-      }
-      col += rowSum * yW;
-    }
-    gl_FragColor = vec4(clamp(col, 0.0, 1.0), 1.0);
-  }
-`;
-
-function createLinearTexture(gl) {
-  const tex = gl.createTexture();
-  gl.bindTexture(gl.TEXTURE_2D, tex);
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
-  return tex;
-}
-
-function linkProgram(gl, vsSrc, fsSrc) {
-  const vs = compileShader(gl, gl.VERTEX_SHADER, vsSrc);
-  const fs = compileShader(gl, gl.FRAGMENT_SHADER, fsSrc);
-  const prog = gl.createProgram();
-  gl.attachShader(prog, vs);
-  gl.attachShader(prog, fs);
-  gl.linkProgram(prog);
-  gl.deleteShader(vs);
-  gl.deleteShader(fs);
-  if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
-    gl.deleteProgram(prog);
-    return null;
-  }
-  return prog;
-}
-
-function runNativeDeblurWebGL(sourceCanvas, outW, outH, iterations = 5, damp = 0.85) {
-  const inW = sourceCanvas.width;
-  const inH = sourceCanvas.height;
-
-  const glCanvas = document.createElement('canvas');
-  glCanvas.width = outW;
-  glCanvas.height = outH;
-
-  const gl = glCanvas.getContext('webgl', {
-    preserveDrawingBuffer: true,
-    premultipliedAlpha: false,
-    antialias: false
-  });
-  if (!gl) return null;
-
-  const releaseContext = () => {
-    const loseCtx = gl.getExtension('WEBGL_lose_context');
-    if (loseCtx) loseCtx.loseContext();
-    glCanvas.width = 0;
-    glCanvas.height = 0;
-  };
-
-  const progBlur = linkProgram(gl, FLIP_VERT_SHADER, RL_BLUR_FRAG);
-  const progRatio = linkProgram(gl, FLIP_VERT_SHADER, RL_RATIO_FRAG);
-  const progUpdate = linkProgram(gl, FLIP_VERT_SHADER, RL_UPDATE_FRAG);
-  const progScale = linkProgram(gl, FLIP_VERT_SHADER, CATMULL_UPSCALER_FRAG);
-
-  if (!progBlur || !progRatio || !progUpdate || !progScale) {
-    if (progBlur) gl.deleteProgram(progBlur);
-    if (progRatio) gl.deleteProgram(progRatio);
-    if (progUpdate) gl.deleteProgram(progUpdate);
-    if (progScale) gl.deleteProgram(progScale);
-    releaseContext();
-    return null;
-  }
-
-  const quad = new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]);
-  const vbo = gl.createBuffer();
-  gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
-  gl.bufferData(gl.ARRAY_BUFFER, quad, gl.STATIC_DRAW);
-
-  const bindQuad = (prog) => {
-    gl.useProgram(prog);
-    const aPos = gl.getAttribLocation(prog, 'aPos');
-    gl.enableVertexAttribArray(aPos);
-    gl.vertexAttribPointer(aPos, 2, gl.FLOAT, false, 0, 0);
-  };
-
-  // Upload source flipped vertically so obsTex and all FBO textures share bottom-up UV orientation
-  gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
-  const obsTex = createLinearTexture(gl);
-  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, sourceCanvas);
-  gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
-
-  const makeTarget = () => {
-    const tex = createLinearTexture(gl);
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, inW, inH, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
-    const fbo = gl.createFramebuffer();
-    gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
-    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
-    const ok = gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE;
-    return { tex, fbo, ok };
-  };
-
-  const tEstA = makeTarget();
-  const tEstB = makeTarget();
-  const tTmp1 = makeTarget();
-  const tTmp2 = makeTarget();
-
-  const cleanup = () => {
-    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-    for (const t of [tEstA, tEstB, tTmp1, tTmp2]) {
-      gl.deleteFramebuffer(t.fbo);
-      gl.deleteTexture(t.tex);
-    }
-    gl.deleteTexture(obsTex);
-    gl.deleteBuffer(vbo);
-    gl.deleteProgram(progBlur);
-    gl.deleteProgram(progRatio);
-    gl.deleteProgram(progUpdate);
-    gl.deleteProgram(progScale);
-    releaseContext();
-  };
-
-  if (!tEstA.ok || !tEstB.ok || !tTmp1.ok || !tTmp2.ok) {
-    cleanup();
-    return null;
-  }
-
-  const unbindAuxUnits = () => {
-    gl.activeTexture(gl.TEXTURE2);
-    gl.bindTexture(gl.TEXTURE_2D, null);
-    gl.activeTexture(gl.TEXTURE1);
-    gl.bindTexture(gl.TEXTURE_2D, null);
-    gl.activeTexture(gl.TEXTURE0);
-    gl.bindTexture(gl.TEXTURE_2D, null);
-  };
-
-  const runSepBlur = (srcTex, outTarget) => {
-    unbindAuxUnits();
-    gl.viewport(0, 0, inW, inH);
-    bindQuad(progBlur);
-    gl.uniform1i(gl.getUniformLocation(progBlur, 'uTex'), 0);
-
-    // Horizontal pass -> tTmp1
-    gl.bindFramebuffer(gl.FRAMEBUFFER, tTmp1.fbo);
-    gl.activeTexture(gl.TEXTURE0);
-    gl.bindTexture(gl.TEXTURE_2D, srcTex);
-    gl.uniform2f(gl.getUniformLocation(progBlur, 'uDir'), 1.0 / inW, 0.0);
-    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
-
-    // Vertical pass -> outTarget
-    gl.bindFramebuffer(gl.FRAMEBUFFER, outTarget.fbo);
-    gl.activeTexture(gl.TEXTURE0);
-    gl.bindTexture(gl.TEXTURE_2D, tTmp1.tex);
-    gl.uniform2f(gl.getUniformLocation(progBlur, 'uDir'), 0.0, 1.0 / inH);
-    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
-  };
-
-  let curEstTex = obsTex;
-  let nextEstTarget = tEstA;
-
-  for (let iter = 0; iter < iterations; iter++) {
-    // 1. blurEst = PSF(curEst) -> tTmp2
-    runSepBlur(curEstTex, tTmp2);
-
-    // 2. ratio = clamp(obs / blurEst) * 0.5 -> tTmp1
-    unbindAuxUnits();
-    gl.viewport(0, 0, inW, inH);
-    gl.bindFramebuffer(gl.FRAMEBUFFER, tTmp1.fbo);
-    bindQuad(progRatio);
-    gl.activeTexture(gl.TEXTURE0);
-    gl.bindTexture(gl.TEXTURE_2D, obsTex);
-    gl.uniform1i(gl.getUniformLocation(progRatio, 'uObs'), 0);
-    gl.activeTexture(gl.TEXTURE1);
-    gl.bindTexture(gl.TEXTURE_2D, tTmp2.tex);
-    gl.uniform1i(gl.getUniformLocation(progRatio, 'uBlur'), 1);
-    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
-
-    // 3. corr = PSF(ratio): H-blur tTmp1 -> tTmp2, V-blur tTmp2 -> tTmp1
-    unbindAuxUnits();
-    bindQuad(progBlur);
-    gl.uniform1i(gl.getUniformLocation(progBlur, 'uTex'), 0);
-    gl.bindFramebuffer(gl.FRAMEBUFFER, tTmp2.fbo);
-    gl.activeTexture(gl.TEXTURE0);
-    gl.bindTexture(gl.TEXTURE_2D, tTmp1.tex);
-    gl.uniform2f(gl.getUniformLocation(progBlur, 'uDir'), 1.0 / inW, 0.0);
-    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
-
-    gl.bindFramebuffer(gl.FRAMEBUFFER, tTmp1.fbo);
-    gl.activeTexture(gl.TEXTURE0);
-    gl.bindTexture(gl.TEXTURE_2D, tTmp2.tex);
-    gl.uniform2f(gl.getUniformLocation(progBlur, 'uDir'), 0.0, 1.0 / inH);
-    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
-
-    // 4. estNext = damped RL update(curEstTex, obsTex, corr=tTmp1) -> nextEstTarget
-    unbindAuxUnits();
-    gl.bindFramebuffer(gl.FRAMEBUFFER, nextEstTarget.fbo);
-    bindQuad(progUpdate);
-    gl.activeTexture(gl.TEXTURE0);
-    gl.bindTexture(gl.TEXTURE_2D, curEstTex);
-    gl.uniform1i(gl.getUniformLocation(progUpdate, 'uEst'), 0);
-    gl.activeTexture(gl.TEXTURE1);
-    gl.bindTexture(gl.TEXTURE_2D, obsTex);
-    gl.uniform1i(gl.getUniformLocation(progUpdate, 'uObs'), 1);
-    gl.activeTexture(gl.TEXTURE2);
-    gl.bindTexture(gl.TEXTURE_2D, tTmp1.tex);
-    gl.uniform1i(gl.getUniformLocation(progUpdate, 'uCorr'), 2);
-    gl.uniform2f(gl.getUniformLocation(progUpdate, 'uTexel'), 1.0 / inW, 1.0 / inH);
-    gl.uniform1f(gl.getUniformLocation(progUpdate, 'uDamp'), damp);
-    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
-
-    curEstTex = nextEstTarget.tex;
-    nextEstTarget = nextEstTarget === tEstA ? tEstB : tEstA;
-  }
-
-  // Final pass: Crisp 4x4 Catmull-Rom bicubic upscale to outW x outH
-  unbindAuxUnits();
-  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-  gl.viewport(0, 0, outW, outH);
-  bindQuad(progScale);
-  gl.activeTexture(gl.TEXTURE0);
-  gl.bindTexture(gl.TEXTURE_2D, curEstTex);
-  gl.uniform1i(gl.getUniformLocation(progScale, 'uTex'), 0);
-  gl.uniform2f(gl.getUniformLocation(progScale, 'uSrcSize'), inW, inH);
-  gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
-  gl.finish();
-
-  const outCanvas = document.createElement('canvas');
-  outCanvas.width = outW;
-  outCanvas.height = outH;
-  outCanvas.getContext('2d').drawImage(glCanvas, 0, 0);
-
-  cleanup();
-  return outCanvas;
-}
-
-function runNativeDeblurCPU(sourceCanvas, outW, outH, iterations = 5, damp = 0.85) {
-  const inW = sourceCanvas.width;
-  const inH = sourceCanvas.height;
-  const n = inW * inH;
-
-  const work = document.createElement('canvas');
-  work.width = inW;
-  work.height = inH;
-  const wctx = work.getContext('2d', { willReadFrequently: true });
-  wctx.drawImage(sourceCanvas, 0, 0);
-  const imgData = wctx.getImageData(0, 0, inW, inH);
-  const data = imgData.data;
-
-  const obs = new Float32Array(n * 3);
-  for (let i = 0, p = 0, b = 0; i < n; i++, p += 4, b += 3) {
-    obs[b] = data[p] / 255;
-    obs[b + 1] = data[p + 1] / 255;
-    obs[b + 2] = data[p + 2] / 255;
-  }
-
-  const kernel = [0.008720, 0.035994, 0.109340, 0.212965, 0.265962, 0.212965, 0.109340, 0.035994, 0.008720];
-  const r = 4;
-  const tmp = new Float32Array(n * 3);
-  const sepBlur = (buf, dst) => {
-    for (let y = 0; y < inH; y++) {
-      const row = y * inW;
-      for (let x = 0; x < inW; x++) {
-        let sr = 0, sg = 0, sb = 0;
-        for (let k = -r; k <= r; k++) {
-          const sp = (row + Math.max(0, Math.min(inW - 1, x + k))) * 3;
-          const kw = kernel[k + r];
-          sr += buf[sp] * kw; sg += buf[sp + 1] * kw; sb += buf[sp + 2] * kw;
-        }
-        const dp = (row + x) * 3;
-        tmp[dp] = sr; tmp[dp + 1] = sg; tmp[dp + 2] = sb;
-      }
-    }
-    for (let y = 0; y < inH; y++) {
-      for (let x = 0; x < inW; x++) {
-        let sr = 0, sg = 0, sb = 0;
-        for (let k = -r; k <= r; k++) {
-          const sp = (Math.max(0, Math.min(inH - 1, y + k)) * inW + x) * 3;
-          const kw = kernel[k + r];
-          sr += tmp[sp] * kw; sg += tmp[sp + 1] * kw; sb += tmp[sp + 2] * kw;
-        }
-        const dp = (y * inW + x) * 3;
-        dst[dp] = sr; dst[dp + 1] = sg; dst[dp + 2] = sb;
-      }
-    }
-  };
-
-  const lumAt = (buf, idx) => 0.2126 * buf[idx * 3] + 0.7152 * buf[idx * 3 + 1] + 0.0722 * buf[idx * 3 + 2];
-  const edgeMask = new Float32Array(n);
-  for (let y = 0; y < inH; y++) {
-    const yT = Math.max(0, y - 1) * inW, yB = Math.min(inH - 1, y + 1) * inW, yC = y * inW;
-    for (let x = 0; x < inW; x++) {
-      const xL = Math.max(0, x - 1), xR = Math.min(inW - 1, x + 1);
-      const grad = Math.hypot(lumAt(obs, yC + xR) - lumAt(obs, yC + xL), lumAt(obs, yB + x) - lumAt(obs, yT + x)) * 2.0;
-      const t = Math.max(0, Math.min(1, (grad - 0.012) / 0.083));
-      edgeMask[yC + x] = t * t * (3.0 - 2.0 * t);
-    }
-  }
-
-  const est = new Float32Array(obs);
-  const scratchA = new Float32Array(n * 3);
-  const scratchB = new Float32Array(n * 3);
-
-  for (let iter = 0; iter < iterations; iter++) {
-    sepBlur(est, scratchA);
-    for (let i = 0; i < n * 3; i++) {
-      scratchB[i] = Math.max(0.55, Math.min(1.85, (obs[i] + 0.015) / (scratchA[i] + 0.015)));
-    }
-    sepBlur(scratchB, scratchA);
-    for (let i = 0, b = 0; i < n; i++, b += 3) {
-      const em = 0.18 + 0.82 * edgeMask[i];
-      const yVal = 0.2126 * est[b] + 0.7152 * est[b + 1] + 0.0722 * est[b + 2];
-      const hiDamp = 1.0 - Math.max(0, Math.min(1, (yVal - 0.76) / 0.20)) * 0.55;
-      const w = damp * em * hiDamp;
-      for (let c = 0; c < 3; c++) {
-        est[b + c] = Math.max(0, Math.min(1, est[b + c] * (1.0 + (scratchA[b + c] - 1.0) * w)));
-      }
-    }
-  }
-
-  for (let i = 0, p = 0, b = 0; i < n; i++, p += 4, b += 3) {
-    data[p] = Math.round(est[b] * 255);
-    data[p + 1] = Math.round(est[b + 1] * 255);
-    data[p + 2] = Math.round(est[b + 2] * 255);
-    data[p + 3] = 255;
-  }
-  wctx.putImageData(imgData, 0, 0);
-
-  const outCanvas = document.createElement('canvas');
-  outCanvas.width = outW;
-  outCanvas.height = outH;
-  const octx = outCanvas.getContext('2d');
-  octx.imageSmoothingEnabled = true;
-  octx.imageSmoothingQuality = 'high';
-  octx.drawImage(work, 0, 0, outW, outH);
-  work.width = 0;
-  work.height = 0;
-  return outCanvas;
-}
-
-/**
- * Public entry point: Fast GPU Native-Resolution 5-Iteration Separable Richardson-Lucy Deblur
- * + Crisp Catmull-Rom 2x HD Upscale (< 60ms WebGL, preserves natural fabric & tie patterns).
- */
-export function runNativeDeblurAndUpscale(
-  sourceCanvas,
-  { targetScale = 2, maxOutputSide = 2048, iterations = 5, damp = 0.85 } = {}
-) {
-  const inW = sourceCanvas.width;
-  const inH = sourceCanvas.height;
-  const desiredW = Math.round(inW * targetScale);
-  const desiredH = Math.round(inH * targetScale);
-  const longestOut = Math.max(desiredW, desiredH);
-  const capRatio = longestOut > maxOutputSide ? maxOutputSide / longestOut : 1;
-  const outW = Math.max(inW, Math.round(desiredW * capRatio));
-  const outH = Math.max(inH, Math.round(desiredH * capRatio));
-
-  try {
-    const glOut = runNativeDeblurWebGL(sourceCanvas, outW, outH, iterations, damp);
-    if (glOut) return { canvas: glOut, width: outW, height: outH };
-  } catch (err) {
-    console.warn('[Clarix] Native RL deblur fallback:', err);
-  }
-
-  const cpuOut = runNativeDeblurCPU(sourceCanvas, outW, outH, iterations, damp);
-  return { canvas: cpuOut, width: outW, height: outH };
-}
-
-// ============================================================================
-// Unified Final Polish Pass (Edge-Gated Micro-Clarity + Contrast + Dark-Selfie Recovery)
-// Applied after GFPGAN face compositing so face, neck, collar, and suit share unified HD sharpness.
+// 2-Pass Iterative Multi-Scale Deconvolution (Van Cittert / additive Richardson-Lucy)
+// Pass 1: 1.6px Gaussian PSF @ 0.95 gain  ->  Pass 2: 3.8px Gaussian PSF @ 0.65 gain
+// Each pass re-blurs the current estimate and adds back the clamped (+-0.22) residual
+// against the observed image, gated by an edge mask so smooth bokeh stays noise-free
+// while suit lapels, ties, collars, fabric folds & hair are genuinely deblurred.
 // ============================================================================
 
 const CLARITY_FRAG_SHADER = `
   precision highp float;
-  uniform sampler2D uTex;
+  uniform sampler2D uEst;      // current estimate (source for pass 1, FBO result for pass 2)
+  uniform sampler2D uObs;      // original observed (blurry) image
+  uniform float uFlipEst;      // 1.0 when uEst is an FBO texture (vertically flipped)
   uniform vec2 uTexel;
+  uniform float uRadius;       // Gaussian PSF radius in px (kernel half-width)
+  uniform float uGain;         // edge reconstruction gain
+  uniform float uFinal;        // 1.0 on the last pass: apply tone, contrast & highlight roll-off
   uniform float uAutoLift;
   uniform vec4 uFace0; // (cx, cy, rx, ry) in UV space; rx <= 0 means unused
   uniform vec4 uFace1;
@@ -942,26 +470,27 @@ const CLARITY_FRAG_SHADER = `
     if (box.z <= 0.0001 || box.w <= 0.0001) return 0.0;
     vec2 d = (uv - box.xy) / box.zw;
     float r = length(d);
-    return 1.0 - smoothstep(0.55, 1.05, r);
+    return 1.0 - smoothstep(0.50, 1.05, r);
   }
 
-  vec3 sampleBlur(vec2 r) {
-    return (
-      texture2D(uTex, vUv).rgb * 4.0 +
-      texture2D(uTex, clamp(vUv + vec2(-r.x, 0.0), 0.0, 1.0)).rgb * 2.0 +
-      texture2D(uTex, clamp(vUv + vec2( r.x, 0.0), 0.0, 1.0)).rgb * 2.0 +
-      texture2D(uTex, clamp(vUv + vec2(0.0, -r.y), 0.0, 1.0)).rgb * 2.0 +
-      texture2D(uTex, clamp(vUv + vec2(0.0,  r.y), 0.0, 1.0)).rgb * 2.0 +
-      texture2D(uTex, clamp(vUv + vec2(-r.x, -r.y), 0.0, 1.0)).rgb +
-      texture2D(uTex, clamp(vUv + vec2( r.x, -r.y), 0.0, 1.0)).rgb +
-      texture2D(uTex, clamp(vUv + vec2(-r.x,  r.y), 0.0, 1.0)).rgb +
-      texture2D(uTex, clamp(vUv + vec2( r.x,  r.y), 0.0, 1.0)).rgb
-    ) / 16.0;
+  vec3 est(vec2 uv) {
+    uv = clamp(uv, 0.0, 1.0);
+    return texture2D(uEst, vec2(uv.x, mix(uv.y, 1.0 - uv.y, uFlipEst))).rgb;
   }
 
-  vec3 unsharpLayer(vec3 center, vec3 blur, float limit, float strength, float hiDamp) {
-    vec3 d = clamp(center - blur, vec3(-limit), vec3(limit));
-    return (max(d, vec3(0.0)) * hiDamp + min(d, vec3(0.0))) * strength;
+  // 5x5-tap Gaussian PSF spanning +-radius (sigma = radius / 2), re-blurring the current estimate
+  vec3 gaussPSF(vec2 uv, float radius) {
+    vec2 stepUv = uTexel * (radius * 0.5);
+    vec3 sum = vec3(0.0);
+    float wsum = 0.0;
+    for (int j = -2; j <= 2; j++) {
+      for (int i = -2; i <= 2; i++) {
+        float w = exp(-0.5 * float(i * i + j * j));
+        sum += est(uv + vec2(float(i), float(j)) * stepUv) * w;
+        wsum += w;
+      }
+    }
+    return sum / wsum;
   }
 
   vec3 compressHighlights(vec3 c) {
@@ -973,64 +502,75 @@ const CLARITY_FRAG_SHADER = `
   }
 
   void main() {
-    vec3 center = texture2D(uTex, vUv).rgb;
-    float cLuma = luma(center);
+    vec3 observed = texture2D(uObs, vUv).rgb;
+    vec3 current = est(vUv);
+    float cLuma = luma(current);
 
     float fMask = max(
       faceEllipseMask(vUv, uFace0),
       max(faceEllipseMask(vUv, uFace1), faceEllipseMask(vUv, uFace2))
     );
 
-    // 1. 3x3 Sobel edge mask keeps background bokeh smooth and noise-free
-    float tl = luma(texture2D(uTex, clamp(vUv + vec2(-1.0, -1.0) * uTexel, 0.0, 1.0)).rgb);
-    float tc = luma(texture2D(uTex, clamp(vUv + vec2( 0.0, -1.0) * uTexel, 0.0, 1.0)).rgb);
-    float tr = luma(texture2D(uTex, clamp(vUv + vec2( 1.0, -1.0) * uTexel, 0.0, 1.0)).rgb);
-    float ml = luma(texture2D(uTex, clamp(vUv + vec2(-1.0,  0.0) * uTexel, 0.0, 1.0)).rgb);
-    float mr = luma(texture2D(uTex, clamp(vUv + vec2( 1.0,  0.0) * uTexel, 0.0, 1.0)).rgb);
-    float bl = luma(texture2D(uTex, clamp(vUv + vec2(-1.0,  1.0) * uTexel, 0.0, 1.0)).rgb);
-    float bc = luma(texture2D(uTex, clamp(vUv + vec2( 0.0,  1.0) * uTexel, 0.0, 1.0)).rgb);
-    float br = luma(texture2D(uTex, clamp(vUv + vec2( 1.0,  1.0) * uTexel, 0.0, 1.0)).rgb);
+    // 1. 3x3 Sobel gradient edge mask on the current estimate (keeps flat bokeh smooth)
+    float tl = luma(est(vUv + vec2(-1.0, -1.0) * uTexel));
+    float tc = luma(est(vUv + vec2( 0.0, -1.0) * uTexel));
+    float tr = luma(est(vUv + vec2( 1.0, -1.0) * uTexel));
+    float ml = luma(est(vUv + vec2(-1.0,  0.0) * uTexel));
+    float mr = luma(est(vUv + vec2( 1.0,  0.0) * uTexel));
+    float bl = luma(est(vUv + vec2(-1.0,  1.0) * uTexel));
+    float bc = luma(est(vUv + vec2( 0.0,  1.0) * uTexel));
+    float br = luma(est(vUv + vec2( 1.0,  1.0) * uTexel));
     float gx = -tl - 2.0 * ml - bl + tr + 2.0 * mr + br;
     float gy = -tl - 2.0 * tc - tr + bl + 2.0 * bc + br;
-    float edgeMask = smoothstep(0.010, 0.085, sqrt(gx * gx + gy * gy));
+    float edgeMask = smoothstep(0.010, 0.08, sqrt(gx * gx + gy * gy));
 
-    // 2. Crisp post-upscale micro-clarity (1.2px fine + 2.8px structure)
-    // Face gets 30% polish so GFPGAN hair/eyes blend seamlessly with RL-deblurred collar & suit
-    vec3 blurFine = sampleBlur(uTexel * 1.2);
-    vec3 blurMed  = sampleBlur(uTexel * 2.8);
-
-    float nonFaceGain = mix(1.0, 0.30, fMask);
-    float hiDamp = 1.0 - smoothstep(0.74, 0.95, cLuma);
+    // 2. Iterative deconvolution step: est += gain * clamp(observed - PSF * est)
+    // Face keeps 40% gain so face, neck, collar & suit share unified optical sharpness
+    float nonFaceGain = mix(1.0, 0.40, fMask);
+    float hiDamp = 1.0 - smoothstep(0.72, 0.94, cLuma);
     float gate = edgeMask * nonFaceGain;
 
-    vec3 fineSharp = unsharpLayer(center, blurFine, 0.13, 0.56 * gate, hiDamp);
-    vec3 medSharp  = unsharpLayer(center, blurMed,  0.10, 0.30 * gate, hiDamp);
+    vec3 reblurred = gaussPSF(vUv, uRadius);
+    vec3 residual = clamp(observed - reblurred, vec3(-0.22), vec3(0.22));
+    residual = max(residual, vec3(0.0)) * hiDamp + min(residual, vec3(0.0));
+    vec3 col = clamp(current + residual * (uGain * gate), 0.0, 1.0);
 
-    vec3 col = clamp(center + fineSharp + medSharp, 0.0, 1.0);
+    if (uFinal > 0.5) {
+      // 3. Automatic Dark-Selfie Luminance Recovery (<0.42 luma)
+      if (uAutoLift > 0.005) {
+        float y = max(0.0005, luma(col));
+        float gammaExp = 1.0 - uAutoLift * 0.34;
+        float liftedY = pow(y, gammaExp);
+        float shadowBoost = pow(clamp(1.0 - y * 1.15, 0.0, 1.0), 1.9) * uAutoLift * 0.22;
+        float targetY = min(0.96, liftedY + shadowBoost);
+        float lumaScale = clamp(targetY / y, 1.0, 2.15);
+        col = col * lumaScale;
 
-    // 3. Automatic Dark-Selfie Luminance Recovery (<0.42 luma)
-    if (uAutoLift > 0.005) {
-      float y = max(0.0005, luma(col));
-      float gammaExp = 1.0 - uAutoLift * 0.34;
-      float liftedY = pow(y, gammaExp);
-      float shadowBoost = pow(clamp(1.0 - y * 1.15, 0.0, 1.0), 1.9) * uAutoLift * 0.22;
-      float targetY = min(0.96, liftedY + shadowBoost);
-      float lumaScale = clamp(targetY / y, 1.0, 2.15);
-      col = col * lumaScale;
+        float avg = (col.r + col.g + col.b) / 3.0;
+        col = mix(vec3(avg), col, 1.0 + uAutoLift * 0.08);
+      }
 
-      float avg = (col.r + col.g + col.b) / 3.0;
-      col = mix(vec3(avg), col, 1.0 + uAutoLift * 0.08);
+      // 4. Subtle edge-preserving contrast boost (1.06) for defined lapels, collars & ties
+      float contrastBoost = 1.0 + 0.06 * (0.20 + 0.80 * edgeMask) * nonFaceGain;
+      col = clamp((col - 0.5) * contrastBoost + 0.5, 0.0, 1.0);
+
+      col = clamp(compressHighlights(max(col, vec3(0.0))), 0.0, 1.0);
     }
-
-    // 4. Subtle edge-preserving contrast boost (1.06) + highlight roll-off
-    float contrastBoost = 1.0 + 0.06 * (0.20 + 0.80 * edgeMask) * nonFaceGain;
-    col = clamp((col - 0.5) * contrastBoost + 0.5, 0.0, 1.0);
-    col = clamp(compressHighlights(max(col, vec3(0.0))), 0.0, 1.0);
 
     gl_FragColor = vec4(col, 1.0);
   }
 `;
 
+const DECONV_PASSES = [
+  { radius: 1.6, gain: 0.95 },
+  { radius: 3.8, gain: 0.65 }
+];
+const DECONV_CLAMP = 0.22;
+
+/**
+ * Measure average luminance across the whole frame and inside detected face box(es)
+ * to compute automatic low-light / dark selfie recovery strength.
+ */
 function computeDarkSelfieLift(canvas, faceBoxes = []) {
   const w = canvas.width;
   const h = canvas.height;
@@ -1059,10 +599,10 @@ function computeDarkSelfieLift(canvas, faceBoxes = []) {
     let fSum = 0;
     let fCount = 0;
     for (const box of faceBoxes) {
-      const x0 = Math.max(0, Math.floor((box.x + box.size * 0.20) * scale));
-      const y0 = Math.max(0, Math.floor((box.y + box.size * 0.20) * scale));
-      const x1 = Math.min(sw, Math.ceil((box.x + box.size * 0.80) * scale));
-      const y1 = Math.min(sh, Math.ceil((box.y + box.size * 0.80) * scale));
+      const x0 = Math.max(0, Math.floor((box.x + box.size * 0.18) * scale));
+      const y0 = Math.max(0, Math.floor((box.y + box.size * 0.18) * scale));
+      const x1 = Math.min(sw, Math.ceil((box.x + box.size * 0.82) * scale));
+      const y1 = Math.min(sh, Math.ceil((box.y + box.size * 0.82) * scale));
       for (let y = y0; y < y1; y++) {
         for (let x = x0; x < x1; x++) {
           const p = (y * sw + x) * 4;
@@ -1085,11 +625,22 @@ function computeDarkSelfieLift(canvas, faceBoxes = []) {
 
 function packFaceUniform(box, width, height) {
   if (!box || width <= 0 || height <= 0) return [0, 0, 0, 0];
+  // Centered on 1.55x (-4%) head crop
   const cx = (box.x + box.size * 0.50) / width;
-  const cy = (box.y + box.size * 0.50) / height;
-  const rx = (box.size * 0.34) / width;
-  const ry = (box.size * 0.40) / height;
+  const cy = (box.y + box.size * 0.48) / height;
+  const rx = (box.size * 0.36) / width;
+  const ry = (box.size * 0.42) / height;
   return [cx, cy, rx, ry];
+}
+
+function createLinearTexture(gl) {
+  const tex = gl.createTexture();
+  gl.bindTexture(gl.TEXTURE_2D, tex);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+  return tex;
 }
 
 function runClarityWebGL(sourceCanvas, faceBoxes, autoLift) {
@@ -1107,6 +658,13 @@ function runClarityWebGL(sourceCanvas, faceBoxes, autoLift) {
   });
   if (!gl) return null;
 
+  const vs = compileShader(gl, gl.VERTEX_SHADER, VERT_SHADER);
+  const fs = compileShader(gl, gl.FRAGMENT_SHADER, CLARITY_FRAG_SHADER);
+  const program = gl.createProgram();
+  gl.attachShader(program, vs);
+  gl.attachShader(program, fs);
+  gl.linkProgram(program);
+
   const releaseContext = () => {
     const loseCtx = gl.getExtension('WEBGL_lose_context');
     if (loseCtx) loseCtx.loseContext();
@@ -1114,8 +672,10 @@ function runClarityWebGL(sourceCanvas, faceBoxes, autoLift) {
     glCanvas.height = 0;
   };
 
-  const program = linkProgram(gl, VERT_SHADER, CLARITY_FRAG_SHADER);
-  if (!program) {
+  if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
+    gl.deleteProgram(program);
+    gl.deleteShader(vs);
+    gl.deleteShader(fs);
     releaseContext();
     return null;
   }
@@ -1132,16 +692,65 @@ function runClarityWebGL(sourceCanvas, faceBoxes, autoLift) {
   gl.enableVertexAttribArray(aPos);
   gl.vertexAttribPointer(aPos, 2, gl.FLOAT, false, 0, 0);
 
-  const tex = createLinearTexture(gl);
+  // Observed (original) texture
+  const srcTex = createLinearTexture(gl);
   gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, sourceCanvas);
 
-  gl.uniform1i(gl.getUniformLocation(program, 'uTex'), 0);
-  gl.uniform2f(gl.getUniformLocation(program, 'uTexel'), 1.0 / w, 1.0 / h);
-  gl.uniform1f(gl.getUniformLocation(program, 'uAutoLift'), autoLift);
-  gl.uniform4fv(gl.getUniformLocation(program, 'uFace0'), new Float32Array(packFaceUniform(faceBoxes[0], w, h)));
-  gl.uniform4fv(gl.getUniformLocation(program, 'uFace1'), new Float32Array(packFaceUniform(faceBoxes[1], w, h)));
-  gl.uniform4fv(gl.getUniformLocation(program, 'uFace2'), new Float32Array(packFaceUniform(faceBoxes[2], w, h)));
+  // Intermediate estimate texture + framebuffer for pass 1
+  const estTex = createLinearTexture(gl);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+  const fbo = gl.createFramebuffer();
+  gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+  gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, estTex, 0);
+  const fboOk = gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE;
 
+  const cleanup = () => {
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.deleteFramebuffer(fbo);
+    gl.deleteTexture(estTex);
+    gl.deleteTexture(srcTex);
+    gl.deleteBuffer(vbo);
+    gl.deleteProgram(program);
+    gl.deleteShader(vs);
+    gl.deleteShader(fs);
+    releaseContext();
+  };
+
+  if (!fboOk) {
+    cleanup();
+    return null;
+  }
+
+  const loc = (name) => gl.getUniformLocation(program, name);
+  gl.uniform1i(loc('uEst'), 0);
+  gl.uniform1i(loc('uObs'), 1);
+  gl.uniform2f(loc('uTexel'), 1.0 / w, 1.0 / h);
+  gl.uniform1f(loc('uAutoLift'), autoLift);
+  gl.uniform4fv(loc('uFace0'), new Float32Array(packFaceUniform(faceBoxes[0], w, h)));
+  gl.uniform4fv(loc('uFace1'), new Float32Array(packFaceUniform(faceBoxes[1], w, h)));
+  gl.uniform4fv(loc('uFace2'), new Float32Array(packFaceUniform(faceBoxes[2], w, h)));
+
+  gl.activeTexture(gl.TEXTURE1);
+  gl.bindTexture(gl.TEXTURE_2D, srcTex);
+
+  // Pass 1: 1.6px PSF @ 0.95 gain, estimate = observed, render into FBO
+  gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+  gl.activeTexture(gl.TEXTURE0);
+  gl.bindTexture(gl.TEXTURE_2D, srcTex);
+  gl.uniform1f(loc('uFlipEst'), 0.0);
+  gl.uniform1f(loc('uRadius'), DECONV_PASSES[0].radius);
+  gl.uniform1f(loc('uGain'), DECONV_PASSES[0].gain);
+  gl.uniform1f(loc('uFinal'), 0.0);
+  gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+
+  // Pass 2: 3.8px PSF @ 0.65 gain on the pass-1 estimate, plus final tone, to the canvas
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+  gl.activeTexture(gl.TEXTURE0);
+  gl.bindTexture(gl.TEXTURE_2D, estTex);
+  gl.uniform1f(loc('uFlipEst'), 1.0);
+  gl.uniform1f(loc('uRadius'), DECONV_PASSES[1].radius);
+  gl.uniform1f(loc('uGain'), DECONV_PASSES[1].gain);
+  gl.uniform1f(loc('uFinal'), 1.0);
   gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
   gl.finish();
 
@@ -1150,16 +759,14 @@ function runClarityWebGL(sourceCanvas, faceBoxes, autoLift) {
   outCanvas.height = h;
   outCanvas.getContext('2d').drawImage(glCanvas, 0, 0);
 
-  gl.deleteTexture(tex);
-  gl.deleteBuffer(vbo);
-  gl.deleteProgram(program);
-  releaseContext();
+  cleanup();
   return outCanvas;
 }
 
 function runClarityCanvas2DFallback(sourceCanvas, faceBoxes, autoLift) {
   const w = sourceCanvas.width;
   const h = sourceCanvas.height;
+  const n = w * h;
   const outCanvas = document.createElement('canvas');
   outCanvas.width = w;
   outCanvas.height = h;
@@ -1167,104 +774,154 @@ function runClarityCanvas2DFallback(sourceCanvas, faceBoxes, autoLift) {
   ctx.drawImage(sourceCanvas, 0, 0);
 
   const imgData = ctx.getImageData(0, 0, w, h);
-  const src = new Uint8ClampedArray(imgData.data);
   const dst = imgData.data;
 
-  const packedFaces = faceBoxes.slice(0, 3).map((b) => ({
-    cx: b.x + b.size * 0.50,
-    cy: b.y + b.size * 0.50,
-    rx: Math.max(1, b.size * 0.34),
-    ry: Math.max(1, b.size * 0.40)
-  }));
+  const obs = new Float32Array(n * 3);
+  for (let i = 0, p = 0, b = 0; i < n; i++, p += 4, b += 3) {
+    obs[b] = dst[p] / 255;
+    obs[b + 1] = dst[p + 1] / 255;
+    obs[b + 2] = dst[p + 2] / 255;
+  }
 
-  const gammaExp = 1.0 - autoLift * 0.34;
-  const clampD = (v, lim) => Math.max(-lim, Math.min(lim, v));
-  const sampleBlur9 = (x, y, rad) => {
-    const x0 = Math.max(0, x - rad), x1 = Math.min(w - 1, x + rad);
-    const y0 = Math.max(0, y - rad) * w, y1 = Math.min(h - 1, y + rad) * w;
-    const yc = y * w;
-    const c = (yc + x) * 4;
-    const l = (yc + x0) * 4, r = (yc + x1) * 4;
-    const t = (y0 + x) * 4, b = (y1 + x) * 4;
-    const tl = (y0 + x0) * 4, tr = (y0 + x1) * 4;
-    const bl = (y1 + x0) * 4, br = (y1 + x1) * 4;
-    const inv = 1 / 4080;
-    return [
-      (src[c] * 4 + (src[l] + src[r] + src[t] + src[b]) * 2 + src[tl] + src[tr] + src[bl] + src[br]) * inv,
-      (src[c + 1] * 4 + (src[l + 1] + src[r + 1] + src[t + 1] + src[b + 1]) * 2 + src[tl + 1] + src[tr + 1] + src[bl + 1] + src[br + 1]) * inv,
-      (src[c + 2] * 4 + (src[l + 2] + src[r + 2] + src[t + 2] + src[b + 2]) * 2 + src[tl + 2] + src[tr + 2] + src[bl + 2] + src[br + 2]) * inv
-    ];
+  // Precompute face mask -> nonFaceGain = mix(1.0, 0.40, fMask)
+  const packedFaces = faceBoxes.slice(0, 3).map((bx) => ({
+    cx: bx.x + bx.size * 0.50,
+    cy: bx.y + bx.size * 0.48,
+    rx: Math.max(1, bx.size * 0.36),
+    ry: Math.max(1, bx.size * 0.42)
+  }));
+  const nonFaceGain = new Float32Array(n).fill(1);
+  if (packedFaces.length > 0) {
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        let fMask = 0;
+        for (const fb of packedFaces) {
+          const dist = Math.hypot((x - fb.cx) / fb.rx, (y - fb.cy) / fb.ry);
+          if (dist < 1.05) {
+            const t = Math.max(0, Math.min(1, (dist - 0.50) / 0.55));
+            const m = 1.0 - t * t * (3.0 - 2.0 * t);
+            if (m > fMask) fMask = m;
+          }
+        }
+        nonFaceGain[y * w + x] = 1.0 - fMask * 0.60;
+      }
+    }
+  }
+
+  const lumAt = (buf, i) => 0.2126 * buf[i * 3] + 0.7152 * buf[i * 3 + 1] + 0.0722 * buf[i * 3 + 2];
+  const smooth = (e0, e1, v) => {
+    const t = Math.max(0, Math.min(1, (v - e0) / (e1 - e0)));
+    return t * t * (3.0 - 2.0 * t);
   };
 
-  for (let y = 0; y < h; y++) {
-    const yCurr = y * w;
-    const yT = Math.max(0, y - 1) * w;
-    const yB = Math.min(h - 1, y + 1) * w;
-
-    for (let x = 0; x < w; x++) {
-      const idx = (yCurr + x) * 4;
-      const xL = Math.max(0, x - 1);
-      const xR = Math.min(w - 1, x + 1);
-
-      let fMask = 0;
-      for (const fb of packedFaces) {
-        const dist = Math.hypot((x - fb.cx) / fb.rx, (y - fb.cy) / fb.ry);
-        if (dist < 1.05) {
-          const t = Math.max(0, Math.min(1, (dist - 0.55) / 0.50));
-          const m = 1.0 - t * t * (3.0 - 2.0 * t);
-          if (m > fMask) fMask = m;
-        }
-      }
-
-      const r = src[idx] / 255;
-      const g = src[idx + 1] / 255;
-      const b = src[idx + 2] / 255;
-      const cLuma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-
-      const iL = (yCurr + xL) * 4, iR = (yCurr + xR) * 4;
-      const iT = (yT + x) * 4, iB = (yB + x) * 4;
-      const lumL = (0.2126 * src[iL] + 0.7152 * src[iL + 1] + 0.0722 * src[iL + 2]) / 255;
-      const lumR = (0.2126 * src[iR] + 0.7152 * src[iR + 1] + 0.0722 * src[iR + 2]) / 255;
-      const lumT = (0.2126 * src[iT] + 0.7152 * src[iT + 1] + 0.0722 * src[iT + 2]) / 255;
-      const lumB = (0.2126 * src[iB] + 0.7152 * src[iB + 1] + 0.0722 * src[iB + 2]) / 255;
-
-      const grad = Math.hypot(lumR - lumL, lumB - lumT) * 2.0;
-      const gt = Math.max(0, Math.min(1, (grad - 0.010) / 0.075));
-      const edgeMask = gt * gt * (3.0 - 2.0 * gt);
-
-      const blurFine = sampleBlur9(x, y, 1);
-      const blurMed = sampleBlur9(x, y, 3);
-
-      const nonFaceGain = 1.0 - fMask * 0.70;
-      const hiDamp = Math.max(0, Math.min(1, 1 - (cLuma - 0.74) / 0.21));
-      const gate = edgeMask * nonFaceGain;
-      const fineAmt = 0.56 * gate;
-      const medAmt = 0.30 * gate;
-
-      const applyD = (d, amt) => (d > 0 ? d * hiDamp : d) * amt;
-      let outR = Math.max(0, Math.min(1, r + applyD(clampD(r - blurFine[0], 0.13), fineAmt) + applyD(clampD(r - blurMed[0], 0.10), medAmt)));
-      let outG = Math.max(0, Math.min(1, g + applyD(clampD(g - blurFine[1], 0.13), fineAmt) + applyD(clampD(g - blurMed[1], 0.10), medAmt)));
-      let outB = Math.max(0, Math.min(1, b + applyD(clampD(b - blurFine[2], 0.13), fineAmt) + applyD(clampD(b - blurMed[2], 0.10), medAmt)));
-
-      if (autoLift > 0.005) {
-        const yVal = Math.max(0.0005, 0.2126 * outR + 0.7152 * outG + 0.0722 * outB);
-        const lifted = Math.pow(yVal, gammaExp) + Math.pow(Math.max(0, 1 - yVal * 1.15), 1.9) * autoLift * 0.22;
-        const sc = Math.max(1, Math.min(2.15, Math.min(0.96, lifted) / yVal));
-        outR *= sc;
-        outG *= sc;
-        outB *= sc;
-      }
-
-      const contrastBoost = 1.0 + 0.06 * (0.20 + 0.80 * edgeMask) * nonFaceGain;
-      outR = Math.max(0, Math.min(1, (outR - 0.5) * contrastBoost + 0.5));
-      outG = Math.max(0, Math.min(1, (outG - 0.5) * contrastBoost + 0.5));
-      outB = Math.max(0, Math.min(1, (outB - 0.5) * contrastBoost + 0.5));
-
-      dst[idx] = Math.round(softCompressHighlight(outR) * 255);
-      dst[idx + 1] = Math.round(softCompressHighlight(outG) * 255);
-      dst[idx + 2] = Math.round(softCompressHighlight(outB) * 255);
-      dst[idx + 3] = 255;
+  // Separable Gaussian PSF (sigma = radius / 2, truncated at +-radius) on a float RGB buffer
+  const gaussBlur = (buf, radius) => {
+    const r = Math.max(1, Math.ceil(radius));
+    const sigma = Math.max(0.5, radius * 0.5);
+    const kernel = new Float32Array(r * 2 + 1);
+    let ks = 0;
+    for (let k = -r; k <= r; k++) {
+      const v = Math.exp(-(k * k) / (2 * sigma * sigma));
+      kernel[k + r] = v;
+      ks += v;
     }
+    for (let k = 0; k < kernel.length; k++) kernel[k] /= ks;
+
+    const tmp = new Float32Array(n * 3);
+    const out = new Float32Array(n * 3);
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        let sr = 0, sg = 0, sb = 0;
+        for (let k = -r; k <= r; k++) {
+          const sp = (y * w + Math.max(0, Math.min(w - 1, x + k))) * 3;
+          const kw = kernel[k + r];
+          sr += buf[sp] * kw; sg += buf[sp + 1] * kw; sb += buf[sp + 2] * kw;
+        }
+        const dp = (y * w + x) * 3;
+        tmp[dp] = sr; tmp[dp + 1] = sg; tmp[dp + 2] = sb;
+      }
+    }
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        let sr = 0, sg = 0, sb = 0;
+        for (let k = -r; k <= r; k++) {
+          const sp = (Math.max(0, Math.min(h - 1, y + k)) * w + x) * 3;
+          const kw = kernel[k + r];
+          sr += tmp[sp] * kw; sg += tmp[sp + 1] * kw; sb += tmp[sp + 2] * kw;
+        }
+        const dp = (y * w + x) * 3;
+        out[dp] = sr; out[dp + 1] = sg; out[dp + 2] = sb;
+      }
+    }
+    return out;
+  };
+
+  const edgeMap = (buf) => {
+    const edges = new Float32Array(n);
+    for (let y = 0; y < h; y++) {
+      const yT = Math.max(0, y - 1) * w;
+      const yB = Math.min(h - 1, y + 1) * w;
+      for (let x = 0; x < w; x++) {
+        const xL = Math.max(0, x - 1);
+        const xR = Math.min(w - 1, x + 1);
+        const grad = Math.hypot(
+          lumAt(buf, y * w + xR) - lumAt(buf, y * w + xL),
+          lumAt(buf, yB + x) - lumAt(buf, yT + x)
+        ) * 2.0;
+        edges[y * w + x] = smooth(0.010, 0.08, grad);
+      }
+    }
+    return edges;
+  };
+
+  // One iterative deconvolution step: est += gain * gate * clamp(obs - PSF * est, +-0.22)
+  let lastEdges = null;
+  const deconvStep = (est, radius, gain) => {
+    const reblurred = gaussBlur(est, radius);
+    const edges = edgeMap(est);
+    lastEdges = edges;
+    const next = new Float32Array(n * 3);
+    for (let i = 0, b = 0; i < n; i++, b += 3) {
+      const gate = edges[i] * nonFaceGain[i] * gain;
+      const hiDamp = Math.max(0, Math.min(1, 1 - (lumAt(est, i) - 0.72) / 0.22));
+      for (let c = 0; c < 3; c++) {
+        let d = Math.max(-DECONV_CLAMP, Math.min(DECONV_CLAMP, obs[b + c] - reblurred[b + c]));
+        if (d > 0) d *= hiDamp;
+        next[b + c] = Math.max(0, Math.min(1, est[b + c] + d * gate));
+      }
+    }
+    return next;
+  };
+
+  let est = obs;
+  for (const pass of DECONV_PASSES) {
+    est = deconvStep(est, pass.radius, pass.gain);
+  }
+
+  const gammaExp = 1.0 - autoLift * 0.34;
+  for (let i = 0, p = 0, b = 0; i < n; i++, p += 4, b += 3) {
+    let outR = est[b];
+    let outG = est[b + 1];
+    let outB = est[b + 2];
+
+    if (autoLift > 0.005) {
+      const yVal = Math.max(0.0005, 0.2126 * outR + 0.7152 * outG + 0.0722 * outB);
+      const lifted = Math.pow(yVal, gammaExp) + Math.pow(Math.max(0, 1 - yVal * 1.15), 1.9) * autoLift * 0.22;
+      const sc = Math.max(1, Math.min(2.15, Math.min(0.96, lifted) / yVal));
+      outR *= sc;
+      outG *= sc;
+      outB *= sc;
+    }
+
+    const contrastBoost = 1.0 + 0.06 * (0.20 + 0.80 * lastEdges[i]) * nonFaceGain[i];
+    outR = Math.max(0, Math.min(1, (outR - 0.5) * contrastBoost + 0.5));
+    outG = Math.max(0, Math.min(1, (outG - 0.5) * contrastBoost + 0.5));
+    outB = Math.max(0, Math.min(1, (outB - 0.5) * contrastBoost + 0.5));
+
+    dst[p] = Math.round(softCompressHighlight(outR) * 255);
+    dst[p + 1] = Math.round(softCompressHighlight(outG) * 255);
+    dst[p + 2] = Math.round(softCompressHighlight(outB) * 255);
+    dst[p + 3] = 255;
   }
 
   ctx.putImageData(imgData, 0, 0);
@@ -1272,7 +929,9 @@ function runClarityCanvas2DFallback(sourceCanvas, faceBoxes, autoLift) {
 }
 
 /**
- * Unified final polish pass: edge-gated micro-clarity + 1.06 contrast + dark-selfie recovery.
+ * 2-pass iterative multi-scale deconvolution (1.6px PSF @ 0.95, 3.8px PSF @ 0.65, residual clamp
+ * +-0.22) gated by smoothstep(0.010, 0.08) edge mask with 40% gain inside faces, followed by a
+ * subtle 1.06 edge-preserving contrast boost + dark-selfie recovery (<0.42 luma).
  */
 export function applySmartFrameClarityAndTone(sourceCanvas, { faceBoxes = [] } = {}) {
   const toneStats = computeDarkSelfieLift(sourceCanvas, faceBoxes);

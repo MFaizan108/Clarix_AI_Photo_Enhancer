@@ -5,7 +5,7 @@
  * using zero-copy Transferable ArrayBuffers.
  */
 
-import { applySmartFrameClarityAndTone, runNativeDeblurAndUpscale } from './filters.js';
+import { applySmartFrameClarityAndTone } from './filters.js';
 
 const MODEL_CACHE_NAME = 'clarix-onnx-models-v1';
 
@@ -232,12 +232,11 @@ async function detectPortraitFaceBoxes(canvas, { requireHighConfidence = false }
       if (faces && faces.length > 0) {
         return faces.map((f) => {
           const b = f.boundingBox;
-          // FFHQ alignment: 1.72x face size centered slightly above midpoint (0.44*h)
-          // places eyes ~46%, mouth ~68%, chin ~81%, and full hair crown cleanly inside 512x512
+          // Shifted slightly upward (-4%) with 1.55x padding so full forehead and hair top stay in sharp GFPGAN core
           const baseDim = Math.max(b.width, b.height);
-          const size = Math.round(baseDim * 1.72);
+          const size = Math.round(baseDim * 1.55);
           const cx = b.x + b.width * 0.5;
-          const cy = b.y + b.height * 0.44;
+          const cy = b.y + b.height * 0.5 - baseDim * 0.04;
           return {
             x: Math.round(cx - size * 0.5),
             y: Math.round(cy - size * 0.5),
@@ -268,7 +267,6 @@ async function detectPortraitFaceBoxes(canvas, { requireHighConfidence = false }
   disposeCanvas(tmp);
 
   const stride = sw + 1;
-  const skinMask = new Uint8Array(sw * sh);
   const skinInt = new Float32Array((sw + 1) * (sh + 1));
   const edgeInt = new Float32Array((sw + 1) * (sh + 1));
 
@@ -285,17 +283,14 @@ async function detectPortraitFaceBoxes(canvas, { requireHighConfidence = false }
       const cb = 128 - 0.168736 * r - 0.331264 * g + 0.5 * b;
       const cr = 128 + 0.5 * r - 0.418688 * g - 0.081312 * b;
 
-      // Hair-rejecting skin range so brown/dark hair does not pull the face crop upward off the chin
       const isSkin =
-        cb >= 77 && cb <= 127 &&
-        cr >= 135 && cr <= 176 &&
-        r > 56 && g > 32 && b > 20 &&
-        r > g * 1.03 && (r - b) > 14 &&
-        lum > 48 && lum < 242
-          ? 1
-          : 0;
-
-      skinMask[y * sw + x] = isSkin;
+        cb >= 75 && cb <= 128 &&
+        cr >= 132 && cr <= 176 &&
+        r > 42 && g > 24 && b > 16 &&
+        r >= g * 0.92 && (r - b) > 10 &&
+        lum > 35 && lum < 245
+          ? 1.0
+          : 0.0;
 
       let grad = 0;
       if (x > 0 && y > 0) {
@@ -329,125 +324,65 @@ async function detectPortraitFaceBoxes(canvas, { requireHighConfidence = false }
   };
 
   const minSampleDim = Math.min(sw, sh);
-  const candidateWFracs = [0.16, 0.20, 0.25, 0.31, 0.38, 0.46, 0.54];
+  const candidateFracs = [0.24, 0.30, 0.36, 0.44, 0.52, 0.60];
   let bestScore = -1;
   let bestBox = null;
 
-  for (const frac of candidateWFracs) {
-    const boxW = Math.max(12, Math.round(minSampleDim * frac));
-    const boxH = Math.min(sh, Math.round(boxW * 1.28));
-    const step = Math.max(2, Math.round(boxW * 0.12));
-    const maxY = Math.max(0, Math.min(sh - boxH, Math.round(sh * 0.72 - boxH * 0.5)));
+  for (const frac of candidateFracs) {
+    const boxS = Math.max(14, Math.round(minSampleDim * frac));
+    const step = Math.max(2, Math.round(boxS * 0.12));
+    const maxY = Math.max(0, Math.min(sh - boxS, Math.round(sh * 0.72 - boxS * 0.5)));
 
     for (let y = 0; y <= maxY; y += step) {
-      for (let x = 0; x <= sw - boxW; x += step) {
+      for (let x = 0; x <= sw - boxS; x += step) {
         const coreSkin = rectMean(
           skinInt,
-          x + boxW * 0.15,
-          y + boxH * 0.12,
-          x + boxW * 0.85,
-          y + boxH * 0.88
+          x + boxS * 0.18,
+          y + boxS * 0.18,
+          x + boxS * 0.82,
+          y + boxS * 0.82
         );
-        if (coreSkin < 0.26) continue;
+        if (coreSkin < 0.22) continue;
 
         const faceDetail = rectMean(
           edgeInt,
-          x + boxW * 0.12,
-          y + boxH * 0.22,
-          x + boxW * 0.88,
-          y + boxH * 0.80
+          x + boxS * 0.16,
+          y + boxS * 0.24,
+          x + boxS * 0.84,
+          y + boxS * 0.78
         );
 
-        const outerPad = boxW * 0.30;
-        const leftSkin = x > 2 ? rectMean(skinInt, x - outerPad, y + boxH * 0.15, x, y + boxH * 0.85) : 0;
-        const rightSkin = x + boxW < sw - 2 ? rectMean(skinInt, x + boxW, y + boxH * 0.15, x + boxW + outerPad, y + boxH * 0.85) : 0;
+        const outerPad = boxS * 0.28;
+        const leftSkin = x > 2 ? rectMean(skinInt, x - outerPad, y + boxS * 0.15, x, y + boxS * 0.85) : 0;
+        const rightSkin = x + boxS < sw - 2 ? rectMean(skinInt, x + boxS, y + boxS * 0.15, x + boxS + outerPad, y + boxS * 0.85) : 0;
         const surroundSkin = 0.5 * (leftSkin + rightSkin);
 
-        const cxNorm = (x + boxW * 0.5) / sw;
-        const cyNorm = (y + boxH * 0.5) / sh;
+        const cxNorm = (x + boxS * 0.5) / sw;
+        const cyNorm = (y + boxS * 0.5) / sh;
         const centerPrior = 1.0 - Math.abs(cxNorm - 0.5) * 0.35;
-        const upperPrior = 1.0 - Math.abs(cyNorm - 0.36) * 0.42;
+        const upperPrior = 1.0 - Math.abs(cyNorm - 0.34) * 0.45;
 
         const score =
-          (coreSkin * 1.20 - surroundSkin * 0.65) *
-          (0.45 + faceDetail * 1.25) *
+          (coreSkin * 1.15 - surroundSkin * 0.55) *
+          (0.45 + faceDetail * 1.2) *
           Math.max(0.4, centerPrior * upperPrior);
 
         if (score > bestScore) {
           bestScore = score;
-          bestBox = { x, y, w: boxW, h: boxH };
+          bestBox = { x, y, size: boxS };
         }
       }
     }
   }
 
-  const minScoreThreshold = requireHighConfidence ? 0.26 : 0.16;
+  const minScoreThreshold = requireHighConfidence ? 0.24 : 0.16;
   if (bestBox && bestScore > minScoreThreshold) {
-    // Refine exact face skin bounds by scanning outward from face center so chin & cheeks stay accurately framed
-    const midX = Math.round(bestBox.x + bestBox.w * 0.5);
-    const midY = Math.round(bestBox.y + bestBox.h * 0.48);
-    const sx0 = Math.max(0, Math.floor(bestBox.x - bestBox.w * 0.25));
-    const sx1 = Math.min(sw - 1, Math.ceil(bestBox.x + bestBox.w * 1.25));
-    const sy0 = Math.max(0, Math.floor(bestBox.y - bestBox.h * 0.20));
-    const sy1 = Math.min(sh - 1, Math.ceil(bestBox.y + bestBox.h * 1.35));
-
-    const colCounts = new Float32Array(sw);
-    let maxCol = 0;
-    for (let x = sx0; x <= sx1; x++) {
-      let c = 0;
-      for (let y = bestBox.y; y < Math.min(sh, bestBox.y + bestBox.h); y++) {
-        c += skinMask[y * sw + x];
-      }
-      colCounts[x] = c;
-      if (c > maxCol) maxCol = c;
-    }
-
-    let faceL = midX;
-    let faceR = midX;
-    for (let x = midX; x >= sx0; x--) {
-      if (colCounts[x] >= maxCol * 0.22) faceL = x;
-      else if (x < midX - Math.max(3, bestBox.w * 0.25)) break;
-    }
-    for (let x = midX; x <= sx1; x++) {
-      if (colCounts[x] >= maxCol * 0.22) faceR = x;
-      else if (x > midX + Math.max(3, bestBox.w * 0.25)) break;
-    }
-
-    const rowCounts = new Float32Array(sh);
-    let maxRow = 0;
-    for (let y = sy0; y <= sy1; y++) {
-      let c = 0;
-      for (let x = faceL; x <= faceR; x++) {
-        c += skinMask[y * sw + x];
-      }
-      rowCounts[y] = c;
-      if (c > maxRow) maxRow = c;
-    }
-
-    let faceT = midY;
-    let faceB = midY;
-    for (let y = midY; y >= sy0; y--) {
-      if (rowCounts[y] >= maxRow * 0.28) faceT = y;
-      else if (y < midY - Math.max(3, bestBox.h * 0.22)) break;
-    }
-    const maxFaceH = Math.round((faceR - faceL + 1) * 1.48);
-    for (let y = midY; y <= Math.min(sy1, faceT + maxFaceH); y++) {
-      if (rowCounts[y] >= maxRow * 0.32) faceB = y;
-      else if (y > midY + Math.max(4, bestBox.h * 0.25)) break;
-    }
-
-    const fL = faceL / scale;
-    const fR = (faceR + 1) / scale;
-    const fT = faceT / scale;
-    const fB = (faceB + 1) / scale;
-    const fW = Math.max(16, fR - fL);
-    const fH = Math.max(20, fB - fT);
-    const faceDim = Math.max(fW * 1.25, fH);
-
-    // FFHQ-aligned square crop: eyes ~46-48%, mouth ~66-70%, chin ~77-82%, full hair crown inside core
-    const size = Math.round(Math.max(minDim * 0.30, Math.min(minDim * 0.90, faceDim * 1.62)));
-    const cx = (fL + fR) * 0.5;
-    const cy = fT + fH * 0.45;
+    // Shifted slightly upward (-4%) with 1.55x padding so full forehead and hair top stay in sharp GFPGAN core
+    const headDim = bestBox.size / scale;
+    const rawSize = headDim * 1.55;
+    const size = Math.round(Math.max(minDim * 0.30, Math.min(minDim * 0.88, rawSize)));
+    const cx = (bestBox.x + bestBox.size * 0.5) / scale;
+    const cy = (bestBox.y + bestBox.size * 0.5) / scale - headDim * 0.04;
     return [{
       x: Math.round(cx - size * 0.5),
       y: Math.round(cy - size * 0.5),
@@ -471,15 +406,15 @@ async function detectPortraitFaceBoxes(canvas, { requireHighConfidence = false }
 
 /**
  * Smooth centered elliptical feather mask for crisp head restoration without halos:
- * - Inner solid core (r <= 0.62): alpha = 255 (covers forehead, eyes, nose, mouth, beard, chin & hair crown)
- * - Smooth cubic falloff (0.62 -> 0.96): alpha = 255 * (1 - t)^3
+ * - Inner solid core (r <= 0.55): alpha = 255
+ * - Smooth cubic falloff (0.55 -> 0.96): alpha = 255 * (1 - t)^3
  * - Outer border (r >= 0.96): alpha = 0
  */
 function applyWideFeatheredAlpha(rgba, size = 512) {
   const half = size * 0.5;
-  const rx = half * 0.92;
-  const ry = half * 0.96;
-  const coreR = 0.62;
+  const rx = half * 0.94;
+  const ry = half * 0.98;
+  const coreR = 0.55;
   const edgeR = 0.96;
   const invSpan = 1.0 / (edgeR - coreR);
 
@@ -508,10 +443,10 @@ function applyWideFeatheredAlpha(rgba, size = 512) {
 
 /**
  * Composite restored 512x512 face crop(s) onto targetCanvas using a smooth elliptical feather
- * and 0.86 blend weight (skin-tone matched in worker so restored eyes, brows, hair & beard are
- * visibly razor-sharp while staying faithful to the original person).
+ * and conservative 0.52 blend weight (52% restored micro-details + 48% original upscaled structure)
+ * so true facial geometry and identity stay faithful.
  */
-function compositeRestoredFaces(targetCanvas, centeredBoxes, restoredBuffers, blendAlpha = 0.86) {
+function compositeRestoredFaces(targetCanvas, centeredBoxes, restoredBuffers, blendAlpha = 0.52) {
   const targetCtx = targetCanvas.getContext('2d');
   const restoredCanvas = document.createElement('canvas');
   restoredCanvas.width = 512;
@@ -752,59 +687,38 @@ export class ClarixAIEngine {
 
   /**
    * Default Auto Mode: Smart HD & Face Restore.
-   * - For medium/large portraits (> 384px): runs GPU 5-iteration separable Richardson-Lucy blind
-   *   deblurring + 2x Catmull-Rom HD upscaling (< 60ms, preserving tie/fabric textures without
-   *   waxy over-smoothing or a 60s CPU delay), then runs FFHQ-aligned GFPGAN v1.4 at full clarity.
-   * - For tiny low-res photos (<= 384px) or non-portrait scenes: runs fast single-tile Real-ESRGAN
-   *   2x super-resolution (plus GFPGAN when a face is present).
-   * - Finishes with unified edge-gated micro-clarity, 1.06 contrast, and dark-selfie recovery.
+   * 1) Always runs Real-ESRGAN (`realesr-general-x4v3`) on the full image, capped at
+   *    480px longest side (384px on mobile) with a 512px tile & 16px overlap so the whole
+   *    frame fits in a single fast tile, then delivers a crisp 2x HD output.
+   * 2) When a portrait face is detected, runs GFPGAN v1.4 on an upward-adjusted head crop
+   *    (1.55x padding, -4% vertical shift) so the full forehead and hair top stay in the sharp
+   *    core, and composites onto the Real-ESRGAN frame using a smooth elliptical feather.
+   * 3) Finishes with 2-pass iterative multi-scale deconvolution (clothing/hair deblur)
+   *    + edge-preserving contrast + dark-selfie recovery.
    */
   async runSmartEnhance(sourceCanvas, { enhanceFaces = true, onProgress, signal } = {}) {
-    const mobile = isMobileOrLowMemory();
-    const origLongest = Math.max(sourceCanvas.width, sourceCanvas.height);
-    const detectedBoxes = enhanceFaces
-      ? await detectPortraitFaceBoxes(sourceCanvas, { requireHighConfidence: true })
-      : [];
-    const shouldRestoreFace = enhanceFaces && detectedBoxes.length > 0;
-
-    // Medium/large portraits (> 384px) use instant GPU native RL deblur + 2x Catmull-Rom upscale
-    // instead of slow waxy Real-ESRGAN, saving ~60s and keeping fabric/tie patterns razor-sharp.
-    const useFastPortraitBase = shouldRestoreFace && origLongest > 384;
-    const baseCap = useFastPortraitBase ? (mobile ? 768 : 1024) : (mobile ? 384 : 448);
-    const safe = prepareSafeInputCanvas(sourceCanvas, baseCap);
+    // Single-tile budget: 480px desktop / 384px mobile keeps Real-ESRGAN to one 512px tile
+    const smartMaxInput = isMobileOrLowMemory() ? 384 : 480;
+    const safe = prepareSafeInputCanvas(sourceCanvas, smartMaxInput);
 
     try {
-      let baseCanvas;
+      const detectedBoxes = enhanceFaces
+        ? await detectPortraitFaceBoxes(safe.canvas, { requireHighConfidence: true })
+        : [];
+      const shouldRestoreFace = enhanceFaces && detectedBoxes.length > 0;
 
-      if (useFastPortraitBase) {
-        onProgress?.({
-          stage: 'tiles',
-          percent: 12,
-          title: 'Deblurring & Upscaling HD...',
-          subtitle: 'Restoring crisp clothing, hair, and fine textures at 2× HD',
-          extra: 'Instant GPU'
-        });
+      // Step 1: Real-ESRGAN full-frame AI super-resolution (single 512px tile, 16px overlap, 2x output)
+      const hdRes = await this.runUpscale(safe.canvas, {
+        targetScale: 2,
+        maxSideOverride: smartMaxInput,
+        tileSizeOverride: 512,
+        overlapOverride: 16,
+        signal,
+        progressScale: shouldRestoreFace ? 0.50 : 0.92,
+        onProgress
+      });
 
-        const deblurRes = runNativeDeblurAndUpscale(safe.canvas, {
-          targetScale: 2,
-          maxOutputSide: mobile ? 1440 : 2048,
-          iterations: 5,
-          damp: 0.85
-        });
-        baseCanvas = deblurRes.canvas;
-      } else {
-        const hdRes = await this.runUpscale(safe.canvas, {
-          targetScale: 2,
-          maxSideOverride: baseCap,
-          tileSizeOverride: 512,
-          overlapOverride: 16,
-          signal,
-          progressScale: shouldRestoreFace ? 0.45 : 0.92,
-          onProgress
-        });
-        baseCanvas = hdRes.canvas;
-      }
-
+      const baseCanvas = hdRes.canvas;
       let restoredFaceBoxes = [];
 
       if (shouldRestoreFace) {
@@ -813,9 +727,9 @@ export class ClarixAIEngine {
           throw new DOMException('Cancelled', 'AbortError');
         }
 
-        // Scale FFHQ-aligned head box(es) from sourceCanvas coordinates onto the 2x HD canvas
-        const scaleX = baseCanvas.width / sourceCanvas.width;
-        const scaleY = baseCanvas.height / sourceCanvas.height;
+        // Step 2: Scale standard centered head box(es) cleanly to the Real-ESRGAN 2x HD canvas
+        const scaleX = baseCanvas.width / safe.safeWidth;
+        const scaleY = baseCanvas.height / safe.safeHeight;
         const scaledBoxes = detectedBoxes.map((b) => ({
           x: Math.round(b.x * scaleX),
           y: Math.round(b.y * scaleY),
@@ -849,8 +763,8 @@ export class ClarixAIEngine {
           {
             type: 'faceRestore',
             crops: cropBuffers,
-            progressBase: useFastPortraitBase ? 15 : 46,
-            progressSpan: useFastPortraitBase ? 78 : 46
+            progressBase: 50,
+            progressSpan: 38
           },
           cropBuffers,
           { onProgress, signal }
@@ -859,7 +773,7 @@ export class ClarixAIEngine {
         this.activeProvider = workerRes.provider || this.activeProvider;
         restoredFaceBoxes = centeredBoxes;
 
-        compositeRestoredFaces(baseCanvas, centeredBoxes, workerRes.restoredBuffers, 0.86);
+        compositeRestoredFaces(baseCanvas, centeredBoxes, workerRes.restoredBuffers, 0.52);
       }
 
       if (signal?.aborted) {
@@ -979,8 +893,8 @@ export class ClarixAIEngine {
 
       this.activeProvider = workerRes.provider || 'wasm';
 
-      // Composite restored 512x512 face(s) at 0.86 blend weight with full restored sharpness
-      compositeRestoredFaces(baseCanvas, centeredBoxes, workerRes.restoredBuffers, 0.86);
+      // Composite restored 512x512 face(s) at 0.52 blend weight to preserve original identity
+      compositeRestoredFaces(baseCanvas, centeredBoxes, workerRes.restoredBuffers, 0.52);
 
       const polished = applySmartFrameClarityAndTone(baseCanvas, {
         faceBoxes: centeredBoxes

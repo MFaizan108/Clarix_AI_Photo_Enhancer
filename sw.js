@@ -1,4 +1,4 @@
-const SHELL_CACHE = 'clarix-shell-v11';
+const SHELL_CACHE = 'clarix-shell-v10';
 const SHELL_ASSETS = [
   './',
   './index.html',
@@ -13,32 +13,6 @@ const SHELL_ASSETS = [
   './assets/icon-192.png',
   './assets/icon-512.png'
 ];
-
-/**
- * Attach COOP + COEP (credentialless) headers to same-origin responses so static hosts
- * like GitHub Pages gain `crossOriginIsolated === true` (unlocking SharedArrayBuffer and
- * 4x-6x faster multi-threaded ONNX WASM inference without breaking CDN fonts or models).
- */
-function withIsolationHeaders(response) {
-  if (!response || response.status === 0 || response.type === 'opaque') {
-    return response;
-  }
-  const headers = new Headers(response.headers);
-  headers.set('Cross-Origin-Opener-Policy', 'same-origin');
-  headers.set('Cross-Origin-Embedder-Policy', 'credentialless');
-  headers.set('Cross-Origin-Resource-Policy', 'same-origin');
-  return new Response(response.body, {
-    status: response.status,
-    statusText: response.statusText,
-    headers
-  });
-}
-
-self.addEventListener('message', (event) => {
-  if (event.data && event.data.type === 'SKIP_WAITING') {
-    self.skipWaiting();
-  }
-});
 
 self.addEventListener('install', (event) => {
   event.waitUntil(
@@ -76,11 +50,11 @@ self.addEventListener('fetch', (event) => {
             const clone = response.clone();
             caches.open(SHELL_CACHE).then((cache) => cache.put(request, clone));
           }
-          return withIsolationHeaders(response);
+          return response;
         })
-        .catch(() => (cached ? withIsolationHeaders(cached) : undefined));
+        .catch(() => cached);
 
-      return cached ? withIsolationHeaders(cached) : networkFetch;
+      return cached || networkFetch;
     })
   );
 });

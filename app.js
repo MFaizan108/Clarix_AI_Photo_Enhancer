@@ -169,23 +169,7 @@ async function boot() {
 
 function registerServiceWorker() {
   if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost' || location.hostname === '127.0.0.1')) {
-    const maybeReloadForIsolation = () => {
-      if (window.crossOriginIsolated) return;
-      if (state.originalCanvas || state.isProcessing) return;
-      if (sessionStorage.getItem('clarix_coi_reloaded') === '1') return;
-      sessionStorage.setItem('clarix_coi_reloaded', '1');
-      window.location.reload();
-    };
-
-    navigator.serviceWorker.addEventListener('controllerchange', maybeReloadForIsolation);
-
-    navigator.serviceWorker.register('./sw.js', { scope: './' }).then((reg) => {
-      if (navigator.serviceWorker.controller && !window.crossOriginIsolated) {
-        maybeReloadForIsolation();
-      } else if (reg.waiting) {
-        reg.waiting.postMessage?.({ type: 'SKIP_WAITING' });
-      }
-    }).catch(() => {
+    navigator.serviceWorker.register('./sw.js', { scope: './' }).catch(() => {
       // Non-fatal in restricted local previews
     });
   }
