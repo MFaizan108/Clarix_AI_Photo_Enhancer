@@ -442,6 +442,38 @@ function applyWideFeatheredAlpha(rgba, size = 512) {
 }
 
 /**
+ * Composite restored 512x512 face crop(s) onto targetCanvas using a smooth elliptical feather
+ * and conservative 0.52 blend weight (52% restored micro-details + 48% original upscaled structure)
+ * so true facial geometry and identity stay faithful.
+ */
+function compositeRestoredFaces(targetCanvas, centeredBoxes, restoredBuffers, blendAlpha = 0.52) {
+  const targetCtx = targetCanvas.getContext('2d');
+  const restoredCanvas = document.createElement('canvas');
+  restoredCanvas.width = 512;
+  restoredCanvas.height = 512;
+  const restoredCtx = restoredCanvas.getContext('2d');
+
+  try {
+    for (let idx = 0; idx < restoredBuffers.length; idx++) {
+      const box = centeredBoxes[idx];
+      const rgba = new Uint8ClampedArray(restoredBuffers[idx]);
+      // Clean smooth elliptical feather (r <= 0.55 solid core -> 0.0 at r = 0.96)
+      applyWideFeatheredAlpha(rgba, 512);
+      restoredCtx.putImageData(new ImageData(rgba, 512, 512), 0, 0);
+
+      targetCtx.save();
+      targetCtx.globalAlpha = blendAlpha;
+      targetCtx.imageSmoothingEnabled = true;
+      targetCtx.imageSmoothingQuality = 'high';
+      targetCtx.drawImage(restoredCanvas, 0, 0, 512, 512, box.x, box.y, box.size, box.size);
+      targetCtx.restore();
+    }
+  } finally {
+    disposeCanvas(restoredCanvas);
+  }
+}
+
+/**
  * Main ONNX AI Engine — delegates heavy compute to a dedicated Web Worker (`./ai-worker.js`).
  */
 export class ClarixAIEngine {
@@ -655,16 +687,18 @@ export class ClarixAIEngine {
 
   /**
    * Default Auto Mode: Smart HD & Face Restore.
-   * 1) Always runs tiled Real-ESRGAN (`realesr-general-x4v3`) on the full image
-   *    (capped at 800px longest side with 512px tiles & 32px overlap) so medium photos
-   *    run at full native resolution to deblur & reconstruct suits, ties, collars, and details.
+   * 1) Always runs Real-ESRGAN (`realesr-general-x4v3`) on the full image, capped at
+   *    480px longest side (384px on mobile) with a 512px tile & 16px overlap so the whole
+   *    frame fits in a single fast tile, then delivers a crisp 2x HD output.
    * 2) When a portrait face is detected, runs GFPGAN v1.4 on an upward-adjusted head crop
    *    (1.55x padding, -4% vertical shift) so the full forehead and hair top stay in the sharp
    *    core, and composites onto the Real-ESRGAN frame using a smooth elliptical feather.
-   * 3) Finishes with dual-radius edge-aware clarity + edge-preserving contrast + dark-selfie recovery.
+   * 3) Finishes with 2-pass iterative multi-scale deconvolution (clothing/hair deblur)
+   *    + edge-preserving contrast + dark-selfie recovery.
    */
   async runSmartEnhance(sourceCanvas, { enhanceFaces = true, onProgress, signal } = {}) {
-    const smartMaxInput = 800;
+    // Single-tile budget: 480px desktop / 384px mobile keeps Real-ESRGAN to one 512px tile
+    const smartMaxInput = isMobileOrLowMemory() ? 384 : 480;
     const safe = prepareSafeInputCanvas(sourceCanvas, smartMaxInput);
 
     try {
@@ -673,12 +707,12 @@ export class ClarixAIEngine {
         : [];
       const shouldRestoreFace = enhanceFaces && detectedBoxes.length > 0;
 
-      // Step 1: Real-ESRGAN full-frame AI super-resolution (up to 800px native side, 512px tile, 32px overlap)
+      // Step 1: Real-ESRGAN full-frame AI super-resolution (single 512px tile, 16px overlap, 2x output)
       const hdRes = await this.runUpscale(safe.canvas, {
-        targetScale: 4,
+        targetScale: 2,
         maxSideOverride: smartMaxInput,
         tileSizeOverride: 512,
-        overlapOverride: 32,
+        overlapOverride: 16,
         signal,
         progressScale: shouldRestoreFace ? 0.50 : 0.92,
         onProgress
@@ -693,7 +727,7 @@ export class ClarixAIEngine {
           throw new DOMException('Cancelled', 'AbortError');
         }
 
-        // Step 2: Scale standard centered head box(es) cleanly to the Real-ESRGAN 4x HD canvas
+        // Step 2: Scale standard centered head box(es) cleanly to the Real-ESRGAN 2x HD canvas
         const scaleX = baseCanvas.width / safe.safeWidth;
         const scaleY = baseCanvas.height / safe.safeHeight;
         const scaledBoxes = detectedBoxes.map((b) => ({
@@ -739,30 +773,7 @@ export class ClarixAIEngine {
         this.activeProvider = workerRes.provider || this.activeProvider;
         restoredFaceBoxes = centeredBoxes;
 
-        const baseCtx = baseCanvas.getContext('2d');
-        const restoredCanvas = document.createElement('canvas');
-        restoredCanvas.width = 512;
-        restoredCanvas.height = 512;
-        const restoredCtx = restoredCanvas.getContext('2d');
-
-        try {
-          for (let idx = 0; idx < workerRes.restoredBuffers.length; idx++) {
-            const box = centeredBoxes[idx];
-            const rgba = new Uint8ClampedArray(workerRes.restoredBuffers[idx]);
-            // Clean smooth elliptical feather (r <= 0.55 solid core -> 0.0 at r = 0.96)
-            applyWideFeatheredAlpha(rgba, 512);
-            restoredCtx.putImageData(new ImageData(rgba, 512, 512), 0, 0);
-
-            baseCtx.save();
-            baseCtx.globalAlpha = 0.85;
-            baseCtx.imageSmoothingEnabled = true;
-            baseCtx.imageSmoothingQuality = 'high';
-            baseCtx.drawImage(restoredCanvas, 0, 0, 512, 512, box.x, box.y, box.size, box.size);
-            baseCtx.restore();
-          }
-        } finally {
-          disposeCanvas(restoredCanvas);
-        }
+        compositeRestoredFaces(baseCanvas, centeredBoxes, workerRes.restoredBuffers, 0.52);
       }
 
       if (signal?.aborted) {
@@ -882,30 +893,8 @@ export class ClarixAIEngine {
 
       this.activeProvider = workerRes.provider || 'wasm';
 
-      // Composite restored 512x512 face(s) seamlessly onto baseCanvas with wide cubic feathering
-      const baseCtx = baseCanvas.getContext('2d');
-      const restoredCanvas = document.createElement('canvas');
-      restoredCanvas.width = 512;
-      restoredCanvas.height = 512;
-      const restoredCtx = restoredCanvas.getContext('2d');
-
-      try {
-        for (let idx = 0; idx < workerRes.restoredBuffers.length; idx++) {
-          const box = centeredBoxes[idx];
-          const rgba = new Uint8ClampedArray(workerRes.restoredBuffers[idx]);
-          applyWideFeatheredAlpha(rgba, 512);
-          restoredCtx.putImageData(new ImageData(rgba, 512, 512), 0, 0);
-
-          baseCtx.save();
-          baseCtx.globalAlpha = 0.85;
-          baseCtx.imageSmoothingEnabled = true;
-          baseCtx.imageSmoothingQuality = 'high';
-          baseCtx.drawImage(restoredCanvas, 0, 0, 512, 512, box.x, box.y, box.size, box.size);
-          baseCtx.restore();
-        }
-      } finally {
-        disposeCanvas(restoredCanvas);
-      }
+      // Composite restored 512x512 face(s) at 0.52 blend weight to preserve original identity
+      compositeRestoredFaces(baseCanvas, centeredBoxes, workerRes.restoredBuffers, 0.52);
 
       const polished = applySmartFrameClarityAndTone(baseCanvas, {
         faceBoxes: centeredBoxes

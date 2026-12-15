@@ -347,27 +347,43 @@ function extractClampedTileRGBA(srcData, srcW, srcH, tileX, tileY, tileW, tileH)
   return out;
 }
 
-function boxBlurRGBA(srcData, width, height, radius = 2) {
+/**
+ * Fast separable 1D Gaussian blur for frequency-locked face detail injection.
+ * Supports Uint8ClampedArray RGBA (channels = 4) and Float32Array RGB (channels = 3).
+ */
+function gaussianBlurRGB(srcData, width, height, radius = 10, channels = 3) {
+  const sigma = Math.max(1.0, radius * 0.45);
+  const twoSigmaSq = 2.0 * sigma * sigma;
+  const kernel = new Float32Array(radius * 2 + 1);
+  let kSum = 0;
+  for (let k = -radius; k <= radius; k++) {
+    const w = Math.exp(-(k * k) / twoSigmaSq);
+    kernel[k + radius] = w;
+    kSum += w;
+  }
+  for (let i = 0; i < kernel.length; i++) {
+    kernel[i] /= kSum;
+  }
+
   const tmp = new Float32Array(width * height * 3);
   const out = new Float32Array(width * height * 3);
-  const diam = radius * 2 + 1;
-  const invDiam = 1.0 / diam;
 
   for (let y = 0; y < height; y++) {
-    const rowOff = y * width;
+    const rowBase = y * width;
     for (let x = 0; x < width; x++) {
       let r = 0, g = 0, b = 0;
       for (let k = -radius; k <= radius; k++) {
         const sx = Math.max(0, Math.min(width - 1, x + k));
-        const sp = (rowOff + sx) * 4;
-        r += srcData[sp];
-        g += srcData[sp + 1];
-        b += srcData[sp + 2];
+        const sp = (rowBase + sx) * channels;
+        const kw = kernel[k + radius];
+        r += srcData[sp] * kw;
+        g += srcData[sp + 1] * kw;
+        b += srcData[sp + 2] * kw;
       }
-      const dp = (rowOff + x) * 3;
-      tmp[dp] = r * invDiam;
-      tmp[dp + 1] = g * invDiam;
-      tmp[dp + 2] = b * invDiam;
+      const dp = (rowBase + x) * 3;
+      tmp[dp] = r;
+      tmp[dp + 1] = g;
+      tmp[dp + 2] = b;
     }
   }
 
@@ -377,14 +393,15 @@ function boxBlurRGBA(srcData, width, height, radius = 2) {
       for (let k = -radius; k <= radius; k++) {
         const sy = Math.max(0, Math.min(height - 1, y + k));
         const sp = (sy * width + x) * 3;
-        r += tmp[sp];
-        g += tmp[sp + 1];
-        b += tmp[sp + 2];
+        const kw = kernel[k + radius];
+        r += tmp[sp] * kw;
+        g += tmp[sp + 1] * kw;
+        b += tmp[sp + 2] * kw;
       }
       const dp = (y * width + x) * 3;
-      out[dp] = r * invDiam;
-      out[dp + 1] = g * invDiam;
-      out[dp + 2] = b * invDiam;
+      out[dp] = r;
+      out[dp + 1] = g;
+      out[dp + 2] = b;
     }
   }
   return out;
@@ -607,8 +624,6 @@ async function handleFaceRestore(msg, signal) {
       const outTensor = outputs[outputName];
       const outData = await outTensor.getData();
 
-      // High-frequency detail pass from original crop (original - blurred_original)
-      const blurredOrig = boxBlurRGBA(origBytes, 512, 512, 2);
       const plane = 512 * 512;
       const outRGBA = new Uint8ClampedArray(plane * 4);
 
@@ -664,10 +679,9 @@ async function handleFaceRestore(msg, signal) {
 
       const toneMatchWeight = 0.85;
       const keepRawWeight = 1.0 - toneMatchWeight;
-      const detailBlend = 0.40;
-      const clampDetail = (d) => Math.max(-28, Math.min(28, d));
+      const matchedGFPGAN = new Float32Array(plane * 3);
 
-      for (let i = 0, p = 0, bIdx = 0; i < plane; i++, p += 4, bIdx += 3) {
+      for (let i = 0, bIdx = 0; i < plane; i++, bIdx += 3) {
         const gr = (Math.max(-1.0, Math.min(1.0, outData[i])) + 1.0) * 127.5;
         const gg = (Math.max(-1.0, Math.min(1.0, outData[plane + i])) + 1.0) * 127.5;
         const gb = (Math.max(-1.0, Math.min(1.0, outData[2 * plane + i])) + 1.0) * 127.5;
@@ -676,17 +690,25 @@ async function handleFaceRestore(msg, signal) {
         const mg = (gg - genMeanG) * scaleG + origMeanG;
         const mb = (gb - genMeanB) * scaleB + origMeanB;
 
-        const tr = gr * keepRawWeight + mr * toneMatchWeight;
-        const tg = gg * keepRawWeight + mg * toneMatchWeight;
-        const tb = gb * keepRawWeight + mb * toneMatchWeight;
+        matchedGFPGAN[bIdx] = gr * keepRawWeight + mr * toneMatchWeight;
+        matchedGFPGAN[bIdx + 1] = gg * keepRawWeight + mg * toneMatchWeight;
+        matchedGFPGAN[bIdx + 2] = gb * keepRawWeight + mb * toneMatchWeight;
+      }
 
-        const hfR = clampDetail(origBytes[p] - blurredOrig[bIdx]) * detailBlend;
-        const hfG = clampDetail(origBytes[p + 1] - blurredOrig[bIdx + 1]) * detailBlend;
-        const hfB = clampDetail(origBytes[p + 2] - blurredOrig[bIdx + 2]) * detailBlend;
+      // Lock low-frequency facial structure (radius 10px Gaussian base) from original upscaled face
+      // and inject only GFPGAN's high-frequency restored detail layer at 0.62 strength to preserve identity
+      const origLow = gaussianBlurRGB(origBytes, 512, 512, 10, 4);
+      const gfpLow = gaussianBlurRGB(matchedGFPGAN, 512, 512, 10, 3);
+      const highFreqStrength = 0.62;
 
-        outRGBA[p] = Math.max(0, Math.min(255, Math.round(tr + hfR)));
-        outRGBA[p + 1] = Math.max(0, Math.min(255, Math.round(tg + hfG)));
-        outRGBA[p + 2] = Math.max(0, Math.min(255, Math.round(tb + hfB)));
+      for (let i = 0, p = 0, bIdx = 0; i < plane; i++, p += 4, bIdx += 3) {
+        const hfR = (matchedGFPGAN[bIdx] - gfpLow[bIdx]) * highFreqStrength;
+        const hfG = (matchedGFPGAN[bIdx + 1] - gfpLow[bIdx + 1]) * highFreqStrength;
+        const hfB = (matchedGFPGAN[bIdx + 2] - gfpLow[bIdx + 2]) * highFreqStrength;
+
+        outRGBA[p] = Math.max(0, Math.min(255, Math.round(origLow[bIdx] + hfR)));
+        outRGBA[p + 1] = Math.max(0, Math.min(255, Math.round(origLow[bIdx + 1] + hfG)));
+        outRGBA[p + 2] = Math.max(0, Math.min(255, Math.round(origLow[bIdx + 2] + hfB)));
         outRGBA[p + 3] = 255;
       }
 
