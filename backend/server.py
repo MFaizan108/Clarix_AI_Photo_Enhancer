@@ -12,6 +12,7 @@ Provides:
 from __future__ import annotations
 
 import asyncio
+import gc
 import io
 import logging
 import os
@@ -173,7 +174,7 @@ class ClarixModelManager:
                         model_path=[str(model_path), str(wdn_path)],
                         dni_weight=[0.5, 0.5],
                         model=model,
-                        tile=400,
+                        tile=256 if DEVICE.type == "cpu" else 400,
                         tile_pad=16,
                         pre_pad=0,
                         half=USE_HALF,
@@ -199,13 +200,13 @@ class ClarixModelManager:
                     scale=4,
                     model_path=str(model_path),
                     model=model,
-                    tile=384 if DEVICE.type == "cpu" else 512,
+                    tile=256 if DEVICE.type == "cpu" else 512,
                     tile_pad=16,
                     pre_pad=0,
                     half=USE_HALF,
                     device=DEVICE,
                 )
-                logger.info("Loaded RealESRGAN_x4plus on %s", DEVICE)
+                logger.info("Loaded RealESRGAN_x4plus (tile=%d) on %s", 256 if DEVICE.type == "cpu" else 512, DEVICE)
             return self._esrgan_x4plus
 
     def get_gfpgan(self, upscale: int = 2, bg_upsampler=None):
@@ -250,6 +251,44 @@ def _get_inference_sem() -> asyncio.Semaphore:
 def _smoothstep(edge0: float, edge1: float, x: np.ndarray) -> np.ndarray:
     t = np.clip((x - edge0) / max(1e-6, edge1 - edge0), 0.0, 1.0)
     return t * t * (3.0 - 2.0 * t)
+
+
+def apply_studio_micro_clarity(img_bgr: np.ndarray) -> np.ndarray:
+    """
+    Post-AI LAB Luminance Edge-Aware Studio Micro-Clarity pass.
+    Boosts fine (1.1px) and medium (2.6px) luminance structure strictly on real edges
+    so eyes, hair strands, suit lapels, and fabric folds pop cleanly while flat skies
+    and smooth background bokeh remain noise-free with zero color fringing.
+    """
+    lab = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2LAB).astype(np.float32)
+    L = lab[:, :, 0]
+
+    # Scharr gradient edge mask on L* (keeps flat skies & smooth bokeh completely untouched)
+    gx = cv2.Sobel(L, cv2.CV_32F, 1, 0, ksize=3)
+    gy = cv2.Sobel(L, cv2.CV_32F, 0, 1, ksize=3)
+    grad = cv2.magnitude(gx, gy)
+    edge_mask = _smoothstep(4.5, 22.0, grad)
+
+    # Multi-scale luminance detail extraction (fine micro-texture + medium fabric/hair structure)
+    blur_fine = cv2.GaussianBlur(L, (0, 0), sigmaX=1.1)
+    blur_med = cv2.GaussianBlur(L, (0, 0), sigmaX=2.6)
+
+    d_fine = np.clip(L - blur_fine, -16.0, 16.0)
+    d_med = np.clip(L - blur_med, -14.0, 14.0)
+
+    # Protect bright highlights (white shirts, specular catchlights, bright skies) from halos
+    hi_damp = 1.0 - _smoothstep(192.0, 240.0, L)
+    fine_boost = (np.maximum(d_fine, 0.0) * hi_damp + np.minimum(d_fine, 0.0)) * (0.48 * edge_mask)
+    med_boost = (np.maximum(d_med, 0.0) * hi_damp + np.minimum(d_med, 0.0)) * (0.26 * edge_mask)
+
+    L_sharp = np.clip(L + fine_boost + med_boost, 0.0, 255.0)
+
+    # Gentle edge-gated studio micro-contrast (1.04) with highlight safety
+    contrast_gain = 1.0 + 0.04 * (0.20 + 0.80 * edge_mask) * hi_damp
+    L_final = np.clip((L_sharp - 128.0) * contrast_gain + 128.0, 0.0, 255.0)
+
+    lab[:, :, 0] = L_final
+    return cv2.cvtColor(lab.astype(np.uint8), cv2.COLOR_LAB2BGR)
 
 
 def apply_natural_skin_brightening(
@@ -430,81 +469,100 @@ def _run_enhancement_sync(
     was_brightened = False
     engine_label = "Clarix Server AI"
 
-    if mode == "color_fix":
-        work_bgr = _cap_input_image(orig_bgr, 2400)
-        enhanced = run_color_fix(work_bgr, preset)
-        engine_label = f"Color Fix ({preset})"
+    try:
+        if mode == "color_fix":
+            work_bgr = _cap_input_image(orig_bgr, 2400)
+            enhanced = run_color_fix(work_bgr, preset)
+            engine_label = f"Color Fix ({preset})"
 
-    elif mode == "ultra_4x":
-        out_scale = 2 if scale == 2 else 4
-        max_in = 1024 if out_scale == 2 else 768
-        work_bgr = _cap_input_image(orig_bgr, max_in)
-        upsampler = MODELS.get_realesrgan(variant="x4plus")
-        enhanced, _ = upsampler.enhance(work_bgr, outscale=out_scale)
-        engine_label = f"Real-ESRGAN {out_scale}x"
+        elif mode == "ultra_4x":
+            out_scale = 2 if scale == 2 else 4
+            max_in = 896 if (DEVICE.type == "cpu" and out_scale == 2) else (640 if DEVICE.type == "cpu" else 1024)
+            work_bgr = _cap_input_image(orig_bgr, max_in)
+            upsampler = MODELS.get_realesrgan(variant="x4plus")
+            with torch.inference_mode():
+                enhanced, _ = upsampler.enhance(work_bgr, outscale=out_scale)
+            del work_bgr
+            gc.collect()
+            enhanced = apply_studio_micro_clarity(enhanced)
+            engine_label = f"RealESRGAN_x4plus {out_scale}x"
 
-    else:
-        # Default: smart_hd — Real-ESRGAN full-frame deblur/SR + GFPGAN v1.4 landmark face restore
-        work_bgr = _cap_input_image(orig_bgr, 1200)
-        upsampler = MODELS.get_realesrgan(variant=ESRGAN_VARIANT)
-
-        if enhance_faces:
-            restorer = MODELS.get_gfpgan(upscale=2, bg_upsampler=upsampler)
-            cropped_faces, restored_faces, enhanced = restorer.enhance(
-                work_bgr,
-                has_aligned=False,
-                only_center_face=False,
-                paste_back=True,
-                weight=0.78,
-            )
-            faces_count = len(restored_faces) if restored_faces else 0
-            if hasattr(restorer, "face_helper") and getattr(restorer.face_helper, "det_faces", None):
-                # det_faces are in input image coords; scale by 2x to match restored output
-                scale_x = enhanced.shape[1] / max(1, work_bgr.shape[1])
-                scale_y = enhanced.shape[0] / max(1, work_bgr.shape[0])
-                for det in restorer.face_helper.det_faces:
-                    if len(det) >= 4:
-                        face_boxes.append(
-                            [float(det[0]) * scale_x, float(det[1]) * scale_y, float(det[2]) * scale_x, float(det[3]) * scale_y]
-                        )
-            engine_label = "Real-ESRGAN + GFPGAN v1.4" if faces_count > 0 else "Real-ESRGAN 2x HD"
         else:
-            enhanced, _ = upsampler.enhance(work_bgr, outscale=2)
-            engine_label = "Real-ESRGAN 2x HD"
+            # Default: smart_hd — RealESRGAN_x4plus (tile=256) + GFPGAN v1.4 (weight=0.88)
+            max_in = 960 if DEVICE.type == "cpu" else 1200
+            work_bgr = _cap_input_image(orig_bgr, max_in)
+            upsampler = MODELS.get_realesrgan(variant=ESRGAN_VARIANT)
 
-    # Optional LAB Skin & Low-Light Natural Brightening
-    if skin_brighten:
-        enhanced, was_brightened = apply_natural_skin_brightening(enhanced, face_boxes=face_boxes)
+            if enhance_faces:
+                restorer = MODELS.get_gfpgan(upscale=2, bg_upsampler=upsampler)
+                with torch.inference_mode():
+                    cropped_faces, restored_faces, enhanced = restorer.enhance(
+                        work_bgr,
+                        has_aligned=False,
+                        only_center_face=False,
+                        paste_back=True,
+                        weight=0.88,
+                    )
+                faces_count = len(restored_faces) if restored_faces else 0
+                if hasattr(restorer, "face_helper") and getattr(restorer.face_helper, "det_faces", None):
+                    scale_x = enhanced.shape[1] / max(1, work_bgr.shape[1])
+                    scale_y = enhanced.shape[0] / max(1, work_bgr.shape[0])
+                    for det in restorer.face_helper.det_faces:
+                        if len(det) >= 4:
+                            face_boxes.append(
+                                [float(det[0]) * scale_x, float(det[1]) * scale_y, float(det[2]) * scale_x, float(det[3]) * scale_y]
+                            )
+                del cropped_faces, restored_faces
+                engine_label = "RealESRGAN_x4plus + GFPGAN v1.4" if faces_count > 0 else "RealESRGAN_x4plus 2x HD"
+            else:
+                with torch.inference_mode():
+                    enhanced, _ = upsampler.enhance(work_bgr, outscale=2)
+                engine_label = "RealESRGAN_x4plus 2x HD"
 
-    # Blend with original if strength < 1.0
-    clamped_strength = float(np.clip(strength, 0.0, 1.0))
-    if clamped_strength < 0.995:
-        base_ref = cv2.resize(orig_bgr, (enhanced.shape[1], enhanced.shape[0]), interpolation=cv2.INTER_CUBIC)
-        enhanced = cv2.addWeighted(enhanced, clamped_strength, base_ref, 1.0 - clamped_strength, 0.0)
+            del work_bgr
+            gc.collect()
 
-    # Encode output image
-    fmt = output_format.lower().strip()
-    if fmt in ("jpg", "jpeg"):
-        ok, buf = cv2.imencode(".jpg", enhanced, [int(cv2.IMWRITE_JPEG_QUALITY), 95])
-        media_type = "image/jpeg"
-    else:
-        ok, buf = cv2.imencode(".png", enhanced, [int(cv2.IMWRITE_PNG_COMPRESSION), 3])
-        media_type = "image/png"
+            # Post-AI Studio Micro-Clarity (LAB luminance edge-aware pop, zero sky noise)
+            enhanced = apply_studio_micro_clarity(enhanced)
+            gc.collect()
 
-    if not ok:
-        raise RuntimeError("Failed to encode enhanced output image")
+        # Optional LAB Skin & Low-Light Natural Brightening
+        if skin_brighten:
+            enhanced, was_brightened = apply_natural_skin_brightening(enhanced, face_boxes=face_boxes)
+            gc.collect()
 
-    elapsed = time.perf_counter() - t0
-    meta = {
-        "X-Clarix-Engine": engine_label,
-        "X-Clarix-Device": str(DEVICE),
-        "X-Clarix-Faces": str(faces_count),
-        "X-Clarix-Skin-Brightened": "1" if was_brightened else "0",
-        "X-Clarix-Width": str(enhanced.shape[1]),
-        "X-Clarix-Height": str(enhanced.shape[0]),
-        "X-Clarix-Elapsed": f"{elapsed:.2f}",
-    }
-    return buf.tobytes(), media_type, meta
+        # Blend with original if strength < 1.0
+        clamped_strength = float(np.clip(strength, 0.0, 1.0))
+        if clamped_strength < 0.995:
+            base_ref = cv2.resize(orig_bgr, (enhanced.shape[1], enhanced.shape[0]), interpolation=cv2.INTER_CUBIC)
+            enhanced = cv2.addWeighted(enhanced, clamped_strength, base_ref, 1.0 - clamped_strength, 0.0)
+            del base_ref
+
+        # Encode output image
+        fmt = output_format.lower().strip()
+        if fmt in ("jpg", "jpeg"):
+            ok, buf = cv2.imencode(".jpg", enhanced, [int(cv2.IMWRITE_JPEG_QUALITY), 95])
+            media_type = "image/jpeg"
+        else:
+            ok, buf = cv2.imencode(".png", enhanced, [int(cv2.IMWRITE_PNG_COMPRESSION), 3])
+            media_type = "image/png"
+
+        if not ok:
+            raise RuntimeError("Failed to encode enhanced output image")
+
+        elapsed = time.perf_counter() - t0
+        meta = {
+            "X-Clarix-Engine": engine_label,
+            "X-Clarix-Device": str(DEVICE),
+            "X-Clarix-Faces": str(faces_count),
+            "X-Clarix-Skin-Brightened": "1" if was_brightened else "0",
+            "X-Clarix-Width": str(enhanced.shape[1]),
+            "X-Clarix-Height": str(enhanced.shape[0]),
+            "X-Clarix-Elapsed": f"{elapsed:.2f}",
+        }
+        return buf.tobytes(), media_type, meta
+    finally:
+        gc.collect()
 
 
 # ---------------------------------------------------------------------------
