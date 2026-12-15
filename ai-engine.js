@@ -14,7 +14,7 @@ const MODEL_CACHE_NAME = 'clarix-onnx-models-v1';
  * Leave '' to run 100% on-device in the browser unless overridden via
  * `window.CLARIX_SERVER_URL`, `localStorage.getItem('clarix_server_url')`, or hosted on DuckDNS.
  */
-export const CLARIX_API_BASE = '';
+export const CLARIX_API_BASE = 'https://clarix-ai-photo-enhancer.duckdns.org';
 
 export function getServerBaseUrl() {
   const candidates = [];
