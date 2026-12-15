@@ -1,4 +1,4 @@
-const SHELL_CACHE = 'clarix-shell-v12';
+const SHELL_CACHE = 'clarix-shell-v13';
 const SHELL_ASSETS = [
   './',
   './index.html',
@@ -37,8 +37,8 @@ self.addEventListener('fetch', (event) => {
   if (request.method !== 'GET') return;
 
   const url = new URL(request.url);
-  // Let large ONNX models & external CDN requests bypass the shell SW cache (handled by Cache API in ai-engine.js)
-  if (url.pathname.endsWith('.onnx') || url.origin !== self.location.origin) {
+  // Let API requests, large ONNX models & external CDN requests bypass the shell SW cache
+  if (url.pathname.startsWith('/api/') || url.pathname.endsWith('.onnx') || url.origin !== self.location.origin) {
     return;
   }
 

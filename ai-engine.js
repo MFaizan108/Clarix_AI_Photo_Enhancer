@@ -9,6 +9,78 @@ import { applySmartFrameClarityAndTone } from './filters.js';
 
 const MODEL_CACHE_NAME = 'clarix-onnx-models-v1';
 
+/**
+ * Optional high-precision Python AI server base URL (e.g. 'https://clarix.duckdns.org').
+ * Leave '' to run 100% on-device in the browser unless overridden via
+ * `window.CLARIX_SERVER_URL`, `localStorage.getItem('clarix_server_url')`, or hosted on DuckDNS.
+ */
+export const CLARIX_API_BASE = '';
+
+export function getServerBaseUrl() {
+  const candidates = [];
+  if (typeof window !== 'undefined') {
+    if (typeof window.CLARIX_SERVER_URL === 'string') {
+      candidates.push(window.CLARIX_SERVER_URL);
+    }
+    try {
+      const stored = window.localStorage?.getItem('clarix_server_url');
+      if (stored) candidates.push(stored);
+    } catch {
+      // Storage unavailable in restricted browsing modes
+    }
+  }
+  candidates.push(CLARIX_API_BASE);
+
+  for (const raw of candidates) {
+    const cleaned = String(raw || '').trim().replace(/\/+$/, '');
+    if (cleaned) return cleaned;
+  }
+
+  if (typeof location !== 'undefined' && /\.duckdns\.org$/i.test(location.hostname || '')) {
+    return location.origin.replace(/\/+$/, '');
+  }
+  return '';
+}
+
+function canvasToBlob(canvas, type = 'image/png', quality) {
+  return new Promise((resolve, reject) => {
+    canvas.toBlob(
+      (blob) => (blob ? resolve(blob) : reject(new Error('Failed to encode canvas for server upload.'))),
+      type,
+      quality
+    );
+  });
+}
+
+async function blobToCanvas(blob) {
+  if (typeof createImageBitmap === 'function') {
+    const bitmap = await createImageBitmap(blob);
+    const canvas = document.createElement('canvas');
+    canvas.width = bitmap.width;
+    canvas.height = bitmap.height;
+    canvas.getContext('2d').drawImage(bitmap, 0, 0);
+    bitmap.close();
+    return canvas;
+  }
+
+  const url = URL.createObjectURL(blob);
+  try {
+    const img = await new Promise((resolve, reject) => {
+      const el = new Image();
+      el.onload = () => resolve(el);
+      el.onerror = () => reject(new Error('Failed to decode enhanced server image.'));
+      el.src = url;
+    });
+    const canvas = document.createElement('canvas');
+    canvas.width = img.naturalWidth;
+    canvas.height = img.naturalHeight;
+    canvas.getContext('2d').drawImage(img, 0, 0);
+    return canvas;
+  } finally {
+    URL.revokeObjectURL(url);
+  }
+}
+
 export const MODEL_REGISTRY = {
   upscale: {
     id: 'realesr-general-x4v3',
@@ -483,6 +555,13 @@ export class ClarixAIEngine {
     this.nextJobId = 1;
     this.activeProvider = 'wasm';
     this.capabilities = null;
+    this.serverStatus = {
+      available: false,
+      baseUrl: '',
+      device: '',
+      version: '',
+      checkedAt: 0
+    };
     // Retained for backward compatibility with callers inspecting sessions
     this.sessions = {
       clear: () => this.clearSessions()
@@ -492,7 +571,192 @@ export class ClarixAIEngine {
   async init() {
     this.capabilities = await detectRuntimeCapabilities();
     this.activeProvider = this.capabilities.webgpu ? 'webgpu' : 'wasm';
+    await this.checkServerHealth({ force: true });
     return this.capabilities;
+  }
+
+  async checkServerHealth({ force = false, timeoutMs = 2500 } = {}) {
+    const baseUrl = getServerBaseUrl();
+    if (!baseUrl) {
+      this.serverStatus = { available: false, baseUrl: '', device: '', version: '', checkedAt: Date.now() };
+      return this.serverStatus;
+    }
+
+    const now = Date.now();
+    if (!force && this.serverStatus.baseUrl === baseUrl && now - this.serverStatus.checkedAt < 30_000) {
+      return this.serverStatus;
+    }
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      const res = await fetch(`${baseUrl}/api/health`, {
+        method: 'GET',
+        mode: 'cors',
+        cache: 'no-store',
+        signal: controller.signal
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const data = await res.json();
+      const ok = data && data.status === 'ok';
+      this.serverStatus = {
+        available: Boolean(ok),
+        baseUrl,
+        device: data?.device || 'cpu',
+        version: data?.version || '1.0.0',
+        checkedAt: Date.now()
+      };
+    } catch {
+      this.serverStatus = {
+        available: false,
+        baseUrl,
+        device: '',
+        version: '',
+        checkedAt: Date.now()
+      };
+    } finally {
+      clearTimeout(timer);
+    }
+    return this.serverStatus;
+  }
+
+  /**
+   * Full-Precision Server Enhancement via FastAPI (`/api/enhance`).
+   * Throws on network/server errors so the caller can seamlessly fall back to on-device browser AI.
+   */
+  async enhanceViaServer(
+    sourceCanvas,
+    {
+      mode = 'smart_hd',
+      scale = 4,
+      preset = 'studio',
+      enhanceFaces = true,
+      skinBrighten = true,
+      strength = 1.0,
+      onProgress,
+      signal
+    } = {}
+  ) {
+    const status = await this.checkServerHealth();
+    if (!status.available || !status.baseUrl) {
+      throw new Error('Clarix AI server unavailable');
+    }
+
+    if (signal?.aborted) {
+      throw new DOMException('Cancelled', 'AbortError');
+    }
+
+    onProgress?.({
+      stage: 'upload',
+      percent: 12,
+      title: 'Sending to HD AI Studio...',
+      subtitle: 'Preparing full-precision enhancement',
+      extra: 'High-Precision Server'
+    });
+
+    const blob = await canvasToBlob(sourceCanvas, 'image/png');
+    if (signal?.aborted) {
+      throw new DOMException('Cancelled', 'AbortError');
+    }
+
+    const form = new FormData();
+    form.append('file', blob, 'photo.png');
+    form.append('mode', mode);
+    form.append('scale', String(scale));
+    form.append('preset', preset);
+    form.append('enhance_faces', enhanceFaces ? 'true' : 'false');
+    form.append('skin_brighten', skinBrighten ? 'true' : 'false');
+    form.append('strength', String(Math.max(0, Math.min(1, strength))));
+    form.append('output_format', 'png');
+
+    let pct = 22;
+    const subtitleByMode =
+      mode === 'ultra_4x'
+        ? `Running full-precision Real-ESRGAN ${scale}× super-resolution`
+        : mode === 'color_fix'
+          ? 'Applying studio color balance & natural skin radiance'
+          : 'Running full-precision Real-ESRGAN + GFPGAN v1.4 restoration';
+
+    onProgress?.({
+      stage: 'tiles',
+      percent: pct,
+      title: 'Enhancing in Full-Precision HD...',
+      subtitle: subtitleByMode,
+      extra: 'High-Precision Server'
+    });
+
+    const heartbeat = setInterval(() => {
+      pct = Math.min(88, pct + 3);
+      onProgress?.({
+        stage: 'tiles',
+        percent: pct,
+        title: 'Enhancing in Full-Precision HD...',
+        subtitle: subtitleByMode,
+        extra: 'High-Precision Server'
+      });
+    }, 850);
+
+    try {
+      const response = await fetch(`${status.baseUrl}/api/enhance`, {
+        method: 'POST',
+        body: form,
+        mode: 'cors',
+        signal
+      });
+
+      if (!response.ok) {
+        this.serverStatus.available = false;
+        this.serverStatus.checkedAt = Date.now();
+        throw new Error(`Server returned HTTP ${response.status}`);
+      }
+
+      onProgress?.({
+        stage: 'finalize',
+        percent: 94,
+        title: 'Finalizing HD Photo...',
+        subtitle: 'Decoding full-precision HD result',
+        extra: 'Almost done'
+      });
+
+      const outBlob = await response.blob();
+      const outCanvas = await blobToCanvas(outBlob);
+
+      const facesHeader = Number(response.headers.get('X-Clarix-Faces') || 0);
+      const skinHeader = response.headers.get('X-Clarix-Skin-Brightened') === '1';
+      const engineHeader = response.headers.get('X-Clarix-Engine') || 'Server HD';
+      this.activeProvider = 'server';
+
+      onProgress?.({
+        stage: 'done',
+        percent: 100,
+        title: 'Finalizing HD Photo...',
+        subtitle: `${outCanvas.width}×${outCanvas.height}px ready`,
+        extra: 'Complete'
+      });
+
+      return {
+        canvas: outCanvas,
+        faceRestored: facesHeader > 0,
+        wasBrightened: skinHeader,
+        engineLabel: engineHeader,
+        provider: 'server',
+        safetyInfo: {
+          wasDownscaled: false,
+          originalWidth: sourceCanvas.width,
+          originalHeight: sourceCanvas.height,
+          safeWidth: outCanvas.width,
+          safeHeight: outCanvas.height
+        }
+      };
+    } catch (err) {
+      if (err?.name !== 'AbortError') {
+        this.serverStatus.available = false;
+        this.serverStatus.checkedAt = Date.now();
+      }
+      throw err;
+    } finally {
+      clearInterval(heartbeat);
+    }
   }
 
   ensureWorker() {
@@ -696,7 +960,7 @@ export class ClarixAIEngine {
    * 3) Finishes with 2-pass iterative multi-scale deconvolution (clothing/hair deblur)
    *    + edge-preserving contrast + dark-selfie recovery.
    */
-  async runSmartEnhance(sourceCanvas, { enhanceFaces = true, onProgress, signal } = {}) {
+  async runSmartEnhance(sourceCanvas, { enhanceFaces = true, skinBrighten = true, onProgress, signal } = {}) {
     // Single-tile budget: 480px desktop / 384px mobile keeps Real-ESRGAN to one 512px tile
     const smartMaxInput = isMobileOrLowMemory() ? 384 : 480;
     const safe = prepareSafeInputCanvas(sourceCanvas, smartMaxInput);
@@ -791,7 +1055,8 @@ export class ClarixAIEngine {
       });
 
       const polished = applySmartFrameClarityAndTone(baseCanvas, {
-        faceBoxes: restoredFaceBoxes
+        faceBoxes: restoredFaceBoxes,
+        skinBrighten
       });
       disposeCanvas(baseCanvas);
 
@@ -830,7 +1095,7 @@ export class ClarixAIEngine {
    * Crops tight square head(s) on main thread, transfers 512x512 RGBA buffers zero-copy
    * to `ai-worker.js`, and composites restored face(s) back with portrait-oval feathering.
    */
-  async runFaceEnhance(sourceCanvas, { upscaleBackground = false, onProgress, signal } = {}) {
+  async runFaceEnhance(sourceCanvas, { upscaleBackground = false, skinBrighten = true, onProgress, signal } = {}) {
     const mobile = isMobileOrLowMemory();
     const safe = prepareSafeInputCanvas(sourceCanvas, mobile ? 768 : 1024);
 
@@ -897,7 +1162,8 @@ export class ClarixAIEngine {
       compositeRestoredFaces(baseCanvas, centeredBoxes, workerRes.restoredBuffers, 0.52);
 
       const polished = applySmartFrameClarityAndTone(baseCanvas, {
-        faceBoxes: centeredBoxes
+        faceBoxes: centeredBoxes,
+        skinBrighten
       });
       disposeCanvas(baseCanvas);
       const finalCanvas = polished.canvas;

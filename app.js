@@ -68,6 +68,7 @@ const dom = {
   upscaleOptions: document.getElementById('upscaleOptions'),
   colorOptions: document.getElementById('colorOptions'),
   smartFaceToggle: document.getElementById('smartFaceToggle'),
+  skinBrightenToggle: document.getElementById('skinBrightenToggle'),
   scaleButtons: Array.from(document.querySelectorAll('[data-scale]')),
   presetChips: Array.from(document.querySelectorAll('[data-preset]')),
 
@@ -210,6 +211,13 @@ function initBuiltInSamples() {
 }
 
 async function refreshCacheStatus() {
+  if (engine.serverStatus?.available) {
+    dom.cacheDot.classList.add('has-cache');
+    dom.cacheStatusText.textContent = 'High-Precision AI Server connected';
+    dom.clearCacheBtn.classList.add('hidden');
+    return;
+  }
+
   const summary = await getModelCacheSummary();
   if (summary.count > 0) {
     dom.cacheDot.classList.add('has-cache');
@@ -409,46 +417,82 @@ async function runEnhancement() {
     let safetyInfo = null;
     let faceRestored = false;
     let wasBrightened = false;
+    const enhanceFaces = Boolean(dom.smartFaceToggle?.checked);
+    const skinBrighten = dom.skinBrightenToggle ? Boolean(dom.skinBrightenToggle.checked) : true;
 
-    if (state.mode === 'color') {
-      updateProgressUI({
-        percent: 45,
-        title: 'Sharpening & Enhancing Details...',
-        subtitle: 'Balancing brightness, contrast, and natural colors',
-        extra: 'Instant Fix'
-      });
-      await new Promise((r) => requestAnimationFrame(r));
-
-      // Apply Color & Light Fix on top of existing HD canvas if already upscaled, else original
-      const inputCanvas = state.hasEnhanced && state.rawEnhancedCanvas
+    // Hybrid routing: use full-precision Python AI server when configured & healthy,
+    // otherwise fall back seamlessly to the local browser engine.
+    const serverModeMap = { smart: 'smart_hd', upscale: 'ultra_4x', color: 'color_fix' };
+    const serverInputCanvas =
+      state.mode === 'color' && state.hasEnhanced && state.rawEnhancedCanvas
         ? state.rawEnhancedCanvas
         : state.originalCanvas;
-      const res = runInstantColorEnhance(inputCanvas, state.colorPreset);
-      resultCanvas = res.canvas;
-      updateProgressUI({
-        percent: 100,
-        title: 'Finalizing HD Photo...',
-        subtitle: 'Natural color & light balance ready',
-        extra: 'Complete'
-      });
-    } else if (state.mode === 'smart') {
-      const res = await engine.runSmartEnhance(state.originalCanvas, {
-        enhanceFaces: Boolean(dom.smartFaceToggle?.checked),
-        signal,
-        onProgress: updateProgressUI
-      });
-      resultCanvas = res.canvas;
-      safetyInfo = res.safetyInfo;
-      faceRestored = Boolean(res.faceRestored);
-      wasBrightened = Boolean(res.wasBrightened);
-    } else if (state.mode === 'upscale') {
-      const res = await engine.runUpscale(state.originalCanvas, {
-        targetScale: state.scale,
-        signal,
-        onProgress: updateProgressUI
-      });
-      resultCanvas = res.canvas;
-      safetyInfo = res.safetyInfo;
+
+    const serverHealth = await engine.checkServerHealth();
+    if (serverHealth.available) {
+      try {
+        const srvRes = await engine.enhanceViaServer(serverInputCanvas, {
+          mode: serverModeMap[state.mode] || 'smart_hd',
+          scale: state.scale,
+          preset: state.colorPreset,
+          enhanceFaces,
+          skinBrighten,
+          strength: 1.0,
+          signal,
+          onProgress: updateProgressUI
+        });
+        resultCanvas = srvRes.canvas;
+        safetyInfo = srvRes.safetyInfo;
+        faceRestored = Boolean(srvRes.faceRestored);
+        wasBrightened = Boolean(srvRes.wasBrightened);
+      } catch (srvErr) {
+        if (srvErr?.name === 'AbortError') throw srvErr;
+        console.warn('[Clarix] Server unreachable, falling back to on-device browser engine:', srvErr);
+      }
+    }
+
+    if (!resultCanvas) {
+      if (state.mode === 'color') {
+        updateProgressUI({
+          percent: 45,
+          title: 'Sharpening & Enhancing Details...',
+          subtitle: 'Balancing brightness, contrast, and natural colors',
+          extra: 'Instant Fix'
+        });
+        await new Promise((r) => requestAnimationFrame(r));
+
+        // Apply Color & Light Fix on top of existing HD canvas if already upscaled, else original
+        const inputCanvas = state.hasEnhanced && state.rawEnhancedCanvas
+          ? state.rawEnhancedCanvas
+          : state.originalCanvas;
+        const res = runInstantColorEnhance(inputCanvas, state.colorPreset);
+        resultCanvas = res.canvas;
+        updateProgressUI({
+          percent: 100,
+          title: 'Finalizing HD Photo...',
+          subtitle: 'Natural color & light balance ready',
+          extra: 'Complete'
+        });
+      } else if (state.mode === 'smart') {
+        const res = await engine.runSmartEnhance(state.originalCanvas, {
+          enhanceFaces,
+          skinBrighten,
+          signal,
+          onProgress: updateProgressUI
+        });
+        resultCanvas = res.canvas;
+        safetyInfo = res.safetyInfo;
+        faceRestored = Boolean(res.faceRestored);
+        wasBrightened = Boolean(res.wasBrightened);
+      } else if (state.mode === 'upscale') {
+        const res = await engine.runUpscale(state.originalCanvas, {
+          targetScale: state.scale,
+          signal,
+          onProgress: updateProgressUI
+        });
+        resultCanvas = res.canvas;
+        safetyInfo = res.safetyInfo;
+      }
     }
 
     if (!resultCanvas) return;

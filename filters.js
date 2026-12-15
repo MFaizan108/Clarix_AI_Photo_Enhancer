@@ -457,6 +457,7 @@ const CLARITY_FRAG_SHADER = `
   uniform float uGain;         // edge reconstruction gain
   uniform float uFinal;        // 1.0 on the last pass: apply tone, contrast & highlight roll-off
   uniform float uAutoLift;
+  uniform float uSkinBrighten;
   uniform vec4 uFace0; // (cx, cy, rx, ry) in UV space; rx <= 0 means unused
   uniform vec4 uFace1;
   uniform vec4 uFace2;
@@ -548,6 +549,22 @@ const CLARITY_FRAG_SHADER = `
 
         float avg = (col.r + col.g + col.b) / 3.0;
         col = mix(vec3(avg), col, 1.0 + uAutoLift * 0.08);
+      }
+
+      // 3b. Natural Skin & Low-Light Brightening (highlight-protected, preserves white shirts)
+      if (uSkinBrighten > 0.5) {
+        float cb = 0.5 - 0.168736 * col.r - 0.331264 * col.g + 0.5 * col.b;
+        float cr = 0.5 + 0.5 * col.r - 0.418688 * col.g - 0.081312 * col.b;
+        float ySkin = luma(col);
+        float crMask = smoothstep(0.505, 0.538, cr) * (1.0 - smoothstep(0.675, 0.715, cr));
+        float cbMask = smoothstep(0.290, 0.322, cb) * (1.0 - smoothstep(0.482, 0.515, cb));
+        float lumMask = smoothstep(0.08, 0.20, ySkin) * (1.0 - smoothstep(0.74, 0.93, ySkin));
+        float skinW = clamp(crMask * cbMask * lumMask * (1.0 + 0.35 * fMask), 0.0, 1.0);
+        if (skinW > 0.01) {
+          float hiSafe = 1.0 - smoothstep(0.70, 0.92, ySkin);
+          float lift = 0.085 * pow(max(ySkin, 0.02), 0.62) * hiSafe * skinW;
+          col = clamp(col + vec3(lift * 1.06, lift * 1.01, lift * 0.94), 0.0, 1.0);
+        }
       }
 
       // 4. Subtle edge-preserving contrast boost (1.06) for defined lapels, collars & ties
@@ -643,7 +660,7 @@ function createLinearTexture(gl) {
   return tex;
 }
 
-function runClarityWebGL(sourceCanvas, faceBoxes, autoLift) {
+function runClarityWebGL(sourceCanvas, faceBoxes, autoLift, skinBrighten = true) {
   const w = sourceCanvas.width;
   const h = sourceCanvas.height;
 
@@ -726,6 +743,7 @@ function runClarityWebGL(sourceCanvas, faceBoxes, autoLift) {
   gl.uniform1i(loc('uObs'), 1);
   gl.uniform2f(loc('uTexel'), 1.0 / w, 1.0 / h);
   gl.uniform1f(loc('uAutoLift'), autoLift);
+  gl.uniform1f(loc('uSkinBrighten'), skinBrighten ? 1.0 : 0.0);
   gl.uniform4fv(loc('uFace0'), new Float32Array(packFaceUniform(faceBoxes[0], w, h)));
   gl.uniform4fv(loc('uFace1'), new Float32Array(packFaceUniform(faceBoxes[1], w, h)));
   gl.uniform4fv(loc('uFace2'), new Float32Array(packFaceUniform(faceBoxes[2], w, h)));
@@ -763,7 +781,7 @@ function runClarityWebGL(sourceCanvas, faceBoxes, autoLift) {
   return outCanvas;
 }
 
-function runClarityCanvas2DFallback(sourceCanvas, faceBoxes, autoLift) {
+function runClarityCanvas2DFallback(sourceCanvas, faceBoxes, autoLift, skinBrighten = true) {
   const w = sourceCanvas.width;
   const h = sourceCanvas.height;
   const n = w * h;
@@ -913,6 +931,24 @@ function runClarityCanvas2DFallback(sourceCanvas, faceBoxes, autoLift) {
       outB *= sc;
     }
 
+    if (skinBrighten) {
+      const cb = 0.5 - 0.168736 * outR - 0.331264 * outG + 0.5 * outB;
+      const cr = 0.5 + 0.5 * outR - 0.418688 * outG - 0.081312 * outB;
+      const ySkin = 0.2126 * outR + 0.7152 * outG + 0.0722 * outB;
+      const crMask = smooth(0.505, 0.538, cr) * (1.0 - smooth(0.675, 0.715, cr));
+      const cbMask = smooth(0.290, 0.322, cb) * (1.0 - smooth(0.482, 0.515, cb));
+      const lumMask = smooth(0.08, 0.20, ySkin) * (1.0 - smooth(0.74, 0.93, ySkin));
+      const fBoost = nonFaceGain[i] < 0.99 ? 1.35 : 1.0;
+      const skinW = Math.min(1.0, crMask * cbMask * lumMask * fBoost);
+      if (skinW > 0.01) {
+        const hiSafe = 1.0 - smooth(0.70, 0.92, ySkin);
+        const lift = 0.085 * Math.pow(Math.max(ySkin, 0.02), 0.62) * hiSafe * skinW;
+        outR = Math.min(1, outR + lift * 1.06);
+        outG = Math.min(1, outG + lift * 1.01);
+        outB = Math.min(1, outB + lift * 0.94);
+      }
+    }
+
     const contrastBoost = 1.0 + 0.06 * (0.20 + 0.80 * lastEdges[i]) * nonFaceGain[i];
     outR = Math.max(0, Math.min(1, (outR - 0.5) * contrastBoost + 0.5));
     outG = Math.max(0, Math.min(1, (outG - 0.5) * contrastBoost + 0.5));
@@ -933,18 +969,18 @@ function runClarityCanvas2DFallback(sourceCanvas, faceBoxes, autoLift) {
  * +-0.22) gated by smoothstep(0.010, 0.08) edge mask with 40% gain inside faces, followed by a
  * subtle 1.06 edge-preserving contrast boost + dark-selfie recovery (<0.42 luma).
  */
-export function applySmartFrameClarityAndTone(sourceCanvas, { faceBoxes = [] } = {}) {
+export function applySmartFrameClarityAndTone(sourceCanvas, { faceBoxes = [], skinBrighten = true } = {}) {
   const toneStats = computeDarkSelfieLift(sourceCanvas, faceBoxes);
 
   try {
-    const glOut = runClarityWebGL(sourceCanvas, faceBoxes, toneStats.autoLift);
+    const glOut = runClarityWebGL(sourceCanvas, faceBoxes, toneStats.autoLift, skinBrighten);
     if (glOut) {
-      return { canvas: glOut, ...toneStats };
+      return { canvas: glOut, ...toneStats, wasBrightened: toneStats.wasBrightened || skinBrighten };
     }
   } catch (err) {
     console.warn('[Clarix] Smart clarity fallback:', err);
   }
 
-  const cpuOut = runClarityCanvas2DFallback(sourceCanvas, faceBoxes, toneStats.autoLift);
-  return { canvas: cpuOut, ...toneStats };
+  const cpuOut = runClarityCanvas2DFallback(sourceCanvas, faceBoxes, toneStats.autoLift, skinBrighten);
+  return { canvas: cpuOut, ...toneStats, wasBrightened: toneStats.wasBrightened || skinBrighten };
 }

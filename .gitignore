@@ -6,6 +6,14 @@ models/*.onnx
 *GFPGAN*.onnx
 *codeformer*.onnx
 
+# Exclude large Python AI backend weights & virtualenvs
+backend/weights/*.pth
+backend/weights/facexlib/
+backend/.venv/
+backend/__pycache__/
+gfpgan/weights/
+*.pyc
+
 # OS / Editor junk
 .DS_Store
 Thumbs.db

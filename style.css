@@ -1284,6 +1284,23 @@ button:disabled {
   background: #FFFFFF;
 }
 
+.skin-glow-panel {
+  background: linear-gradient(135deg, rgba(245, 158, 11, 0.08), rgba(99, 102, 241, 0.06));
+  border-color: rgba(245, 158, 11, 0.22);
+}
+
+.skin-glow-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  color: #FDE68A;
+}
+
+.skin-glow-label svg {
+  color: #FBBF24;
+  flex-shrink: 0;
+}
+
 .info-callout {
   display: flex;
   align-items: flex-start;
