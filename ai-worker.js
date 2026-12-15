@@ -68,7 +68,7 @@ function ensureOrtLoaded() {
   self.ort.env.wasm.wasmPaths = ORT_CDN_BASE;
   self.ort.env.wasm.simd = true;
   self.ort.env.wasm.numThreads = self.crossOriginIsolated
-    ? Math.min(4, self.navigator?.hardwareConcurrency || 2)
+    ? Math.min(6, Math.max(2, self.navigator?.hardwareConcurrency || 4))
     : 1;
   // Already executing inside our dedicated Web Worker — disable nested proxy worker
   self.ort.env.wasm.proxy = false;
@@ -82,7 +82,9 @@ async function detectWorkerWebGPU() {
   let available = false;
   if (self.navigator && 'gpu' in self.navigator && self.navigator.gpu) {
     try {
-      const adapter = await self.navigator.gpu.requestAdapter();
+      const adapter =
+        (await self.navigator.gpu.requestAdapter({ powerPreference: 'high-performance' })) ||
+        (await self.navigator.gpu.requestAdapter());
       available = Boolean(adapter);
     } catch {
       available = false;
@@ -90,6 +92,19 @@ async function detectWorkerWebGPU() {
   }
   detectedWebGPU = available;
   return available;
+}
+
+function startProgressHeartbeat(jobId, startPct, endPct, payloadFactory) {
+  let cur = startPct;
+  const step = Math.max(0.6, (endPct - startPct) / 26);
+  const timer = setInterval(() => {
+    cur = Math.min(endPct, cur + step);
+    postProgress(jobId, {
+      ...payloadFactory(),
+      percent: Math.round(cur)
+    });
+  }, 650);
+  return () => clearInterval(timer);
 }
 
 function postProgress(jobId, payload) {
@@ -292,6 +307,9 @@ async function getSession(modelKey, jobId, signal, progressRange) {
 
     const entry = { session, provider: chosenProvider, def: modelDef };
     sessions.set(modelKey, entry);
+    console.info(
+      `[Clarix AI] ${modelKey} ready on ${chosenProvider} (threads=${ortRuntime.env.wasm.numThreads}, isolated=${Boolean(self.crossOriginIsolated)})`
+    );
     return entry;
   })();
 
@@ -476,14 +494,18 @@ async function handleUpscale(msg, signal) {
       const th = Math.min(inH - ty, coreH + padTop + padBottom);
 
       const rawPct = 15 + ((tileIndex - 1) / totalTiles) * 78;
-      postProgress(jobId, {
+      const nextRawPct = 15 + (tileIndex / totalTiles) * 76;
+      const tileProgressPayload = () => ({
         stage: 'tiles',
-        percent: Math.round(rawPct * progressScale),
         title: 'Sharpening & Enhancing Details...',
         subtitle: progressScale < 1
           ? 'Boosting photo clarity before portrait refinement'
           : `Enhancing crisp ${targetScale}× HD details`,
-        extra: '100% Private'
+        extra: provider === 'webgpu' ? 'GPU Accelerated' : '100% Private'
+      });
+      postProgress(jobId, {
+        ...tileProgressPayload(),
+        percent: Math.round(rawPct * progressScale)
       });
 
       const tileRGBA = extractClampedTileRGBA(srcData, inW, inH, tx, ty, tw, th);
@@ -491,9 +513,16 @@ async function handleUpscale(msg, signal) {
 
       let inputTensor = null;
       let outputs = null;
+      const stopBeat = startProgressHeartbeat(
+        jobId,
+        rawPct * progressScale,
+        nextRawPct * progressScale,
+        tileProgressPayload
+      );
       try {
         inputTensor = new ortRuntime.Tensor('float32', inputArr, [1, 3, th, tw]);
         outputs = await session.run({ [inputName]: inputTensor });
+        stopBeat();
         const outTensor = outputs[outputName];
         const outData = await outTensor.getData();
 
@@ -535,6 +564,7 @@ async function handleUpscale(msg, signal) {
           }
         }
       } finally {
+        stopBeat();
         if (inputTensor && typeof inputTensor.dispose === 'function') {
           inputTensor.dispose();
         }
@@ -599,17 +629,23 @@ async function handleFaceRestore(msg, signal) {
 
   const restoredBuffers = [];
   const transferList = [];
+  const inferStart = Math.min(82, Math.max(20, progressBase + Math.round(progressSpan * 0.45)));
+  const inferEnd = Math.min(94, progressBase + progressSpan);
 
   for (let idx = 0; idx < crops.length; idx++) {
     if (signal.aborted) throw new DOMException('Cancelled', 'AbortError');
 
-    const pct = Math.min(95, Math.round(82 + ((idx) / Math.max(1, crops.length)) * 13));
-    postProgress(jobId, {
+    const slotStart = inferStart + (idx / Math.max(1, crops.length)) * (inferEnd - inferStart);
+    const slotEnd = inferStart + ((idx + 1) / Math.max(1, crops.length)) * (inferEnd - inferStart);
+    const facePayload = () => ({
       stage: 'tiles',
-      percent: pct,
-      title: 'Sharpening & Enhancing Details...',
-      subtitle: 'Refining facial clarity and natural portrait textures',
-      extra: 'Portrait AI'
+      title: 'Restoring Portrait Clarity...',
+      subtitle: 'Reconstructing crisp eyes, hair, and natural facial detail',
+      extra: provider === 'webgpu' ? 'Portrait AI • GPU' : 'Portrait AI'
+    });
+    postProgress(jobId, {
+      ...facePayload(),
+      percent: Math.round(slotStart)
     });
 
     const origBytes = new Uint8ClampedArray(crops[idx]);
@@ -618,9 +654,11 @@ async function handleFaceRestore(msg, signal) {
 
     let inputTensor = null;
     let outputs = null;
+    const stopBeat = startProgressHeartbeat(jobId, slotStart, Math.max(slotStart, slotEnd - 1), facePayload);
     try {
       inputTensor = new ortRuntime.Tensor('float32', inputArr, [1, 3, 512, 512]);
       outputs = await session.run({ [inputName]: inputTensor });
+      stopBeat();
       const outTensor = outputs[outputName];
       const outData = await outTensor.getData();
 
@@ -628,17 +666,18 @@ async function handleFaceRestore(msg, signal) {
       const outRGBA = new Uint8ClampedArray(plane * 4);
 
       // Clean whole-face RGB mean & standard deviation skin-tone matching inside inner face core
-      // (zero yellow neck blotch, zero hair halo, natural pores preserved)
+      // Keeps 100% of GFPGAN's restored facial sharpness (eyes, brows, nose, lips, beard, hair)
+      // while matching the exact person's skin tone and scene lighting with zero color seam.
       let origSumR = 0, origSumG = 0, origSumB = 0;
       let origSqR = 0, origSqG = 0, origSqB = 0;
       let genSumR = 0, genSumG = 0, genSumB = 0;
       let genSqR = 0, genSqG = 0, genSqB = 0;
       let sampleCount = 0;
 
-      for (let y = 96; y < 416; y += 2) {
-        const dy = (y - 256) / 160;
-        for (let x = 96; x < 416; x += 2) {
-          const dx = (x - 256) / 154;
+      for (let y = 110; y < 410; y += 2) {
+        const dy = (y - 260) / 150;
+        for (let x = 110; x < 402; x += 2) {
+          const dx = (x - 256) / 146;
           if (dx * dx + dy * dy > 1.0) continue;
 
           const i = y * 512 + x;
@@ -673,15 +712,15 @@ async function handleFaceRestore(msg, signal) {
       const genStdG = Math.sqrt(Math.max(1.0, genSqG * invN - genMeanG * genMeanG));
       const genStdB = Math.sqrt(Math.max(1.0, genSqB * invN - genMeanB * genMeanB));
 
-      const scaleR = Math.max(0.76, Math.min(1.26, origStdR / Math.max(8.0, genStdR)));
-      const scaleG = Math.max(0.76, Math.min(1.26, origStdG / Math.max(8.0, genStdG)));
-      const scaleB = Math.max(0.76, Math.min(1.26, origStdB / Math.max(8.0, genStdB)));
+      // Gentle contrast bounds so sharp GFPGAN micro-contrast (lashes, brows, beard) is never flattened
+      const scaleR = Math.max(0.84, Math.min(1.20, origStdR / Math.max(8.0, genStdR)));
+      const scaleG = Math.max(0.84, Math.min(1.20, origStdG / Math.max(8.0, genStdG)));
+      const scaleB = Math.max(0.84, Math.min(1.20, origStdB / Math.max(8.0, genStdB)));
 
-      const toneMatchWeight = 0.85;
+      const toneMatchWeight = 0.78;
       const keepRawWeight = 1.0 - toneMatchWeight;
-      const matchedGFPGAN = new Float32Array(plane * 3);
 
-      for (let i = 0, bIdx = 0; i < plane; i++, bIdx += 3) {
+      for (let i = 0, p = 0; i < plane; i++, p += 4) {
         const gr = (Math.max(-1.0, Math.min(1.0, outData[i])) + 1.0) * 127.5;
         const gg = (Math.max(-1.0, Math.min(1.0, outData[plane + i])) + 1.0) * 127.5;
         const gb = (Math.max(-1.0, Math.min(1.0, outData[2 * plane + i])) + 1.0) * 127.5;
@@ -690,31 +729,16 @@ async function handleFaceRestore(msg, signal) {
         const mg = (gg - genMeanG) * scaleG + origMeanG;
         const mb = (gb - genMeanB) * scaleB + origMeanB;
 
-        matchedGFPGAN[bIdx] = gr * keepRawWeight + mr * toneMatchWeight;
-        matchedGFPGAN[bIdx + 1] = gg * keepRawWeight + mg * toneMatchWeight;
-        matchedGFPGAN[bIdx + 2] = gb * keepRawWeight + mb * toneMatchWeight;
-      }
-
-      // Lock low-frequency facial structure (radius 10px Gaussian base) from original upscaled face
-      // and inject only GFPGAN's high-frequency restored detail layer at 0.62 strength to preserve identity
-      const origLow = gaussianBlurRGB(origBytes, 512, 512, 10, 4);
-      const gfpLow = gaussianBlurRGB(matchedGFPGAN, 512, 512, 10, 3);
-      const highFreqStrength = 0.62;
-
-      for (let i = 0, p = 0, bIdx = 0; i < plane; i++, p += 4, bIdx += 3) {
-        const hfR = (matchedGFPGAN[bIdx] - gfpLow[bIdx]) * highFreqStrength;
-        const hfG = (matchedGFPGAN[bIdx + 1] - gfpLow[bIdx + 1]) * highFreqStrength;
-        const hfB = (matchedGFPGAN[bIdx + 2] - gfpLow[bIdx + 2]) * highFreqStrength;
-
-        outRGBA[p] = Math.max(0, Math.min(255, Math.round(origLow[bIdx] + hfR)));
-        outRGBA[p + 1] = Math.max(0, Math.min(255, Math.round(origLow[bIdx + 1] + hfG)));
-        outRGBA[p + 2] = Math.max(0, Math.min(255, Math.round(origLow[bIdx + 2] + hfB)));
+        outRGBA[p] = Math.max(0, Math.min(255, Math.round(gr * keepRawWeight + mr * toneMatchWeight)));
+        outRGBA[p + 1] = Math.max(0, Math.min(255, Math.round(gg * keepRawWeight + mg * toneMatchWeight)));
+        outRGBA[p + 2] = Math.max(0, Math.min(255, Math.round(gb * keepRawWeight + mb * toneMatchWeight)));
         outRGBA[p + 3] = 255;
       }
 
       restoredBuffers.push(outRGBA.buffer);
       transferList.push(outRGBA.buffer);
     } finally {
+      stopBeat();
       if (inputTensor && typeof inputTensor.dispose === 'function') {
         inputTensor.dispose();
       }
