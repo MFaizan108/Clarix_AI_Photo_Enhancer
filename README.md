@@ -1,3 +1,5 @@
+Website Link : https://clarix.faizansoft.site/
+
 # Clarix — AI Photo Enhancer
 
 A complete, production-ready, **100% client-side AI Photo Enhancer** powered by **ONNX Runtime Web** (`WebGPU` with automatic `WASM` fallback) and **WebGL**. Zero backend servers, zero API costs, and zero photo uploads—everything runs privately inside the user's browser.
