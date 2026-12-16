@@ -1,4 +1,4 @@
-const SHELL_CACHE = 'clarix-shell-v18';
+const SHELL_CACHE = 'clarix-shell-v19';
 const SHELL_ASSETS = [
   './',
   './index.html',
@@ -37,8 +37,15 @@ self.addEventListener('fetch', (event) => {
   if (request.method !== 'GET') return;
 
   const url = new URL(request.url);
-  // Let API requests, large ONNX models & external CDN requests bypass the shell SW cache
-  if (url.pathname.startsWith('/api/') || url.pathname.endsWith('.onnx') || url.origin !== self.location.origin) {
+  // Let API requests, SEO/verification files, large ONNX models & external CDN requests bypass the shell SW cache
+  if (
+    url.pathname.startsWith('/api/') ||
+    url.pathname === '/google86d4628478adf123.html' ||
+    url.pathname === '/sitemap.xml' ||
+    url.pathname === '/robots.txt' ||
+    url.pathname.endsWith('.onnx') ||
+    url.origin !== self.location.origin
+  ) {
     return;
   }
 
