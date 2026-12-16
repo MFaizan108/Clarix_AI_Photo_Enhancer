@@ -57,6 +57,9 @@ const dom = {
   progressBarFill: document.getElementById('progressBarFill'),
   progressPercent: document.getElementById('progressPercent'),
   progressExtra: document.getElementById('progressExtra'),
+  focusDashCanvas: document.getElementById('focusDashCanvas'),
+  focusDashScore: document.getElementById('focusDashScore'),
+  focusDashBest: document.getElementById('focusDashBest'),
   cancelProcessBtn: document.getElementById('cancelProcessBtn'),
 
   holdOriginalBtn: document.getElementById('holdOriginalBtn'),
@@ -385,11 +388,164 @@ function updateProgressUI({ percent = 0, title = 'Preparing AI Studio...', subti
 }
 
 function cancelEnhancement() {
+  focusDash.stop();
   if (state.abortController) {
     state.abortController.abort();
     state.abortController = null;
   }
 }
+
+// ============================================================================
+// Focus Dash — Zero-Dependency Loading Modal Mini-Game
+// ============================================================================
+const focusDash = (() => {
+  const W = 280, H = 120, GY = 98, PX = 44, R = 9, BEST_KEY = 'clarix_focus_dash_best';
+  const canvas = dom.focusDashCanvas;
+  const ctx = canvas ? canvas.getContext('2d') : null;
+  let active = false, rafId = 0, lastTs = 0, mode = 'idle'; // 'idle' | 'play' | 'over'
+  let py = GY - R, vy = 0, jumps = 0, speed = 132, score = 0, best = 0;
+  let obsTimer = 0.7, sparkTimer = 0.4, gridOff = 0, overAt = 0;
+  let blocks = [], sparks = [], pops = [];
+
+  try { best = Math.max(0, parseInt(localStorage.getItem(BEST_KEY) || '0', 10) || 0); } catch {}
+  const syncHud = () => {
+    const s = Math.floor(score);
+    if (s > best) { best = s; try { localStorage.setItem(BEST_KEY, String(best)); } catch {} }
+    if (dom.focusDashScore) dom.focusDashScore.textContent = String(s);
+    if (dom.focusDashBest) dom.focusDashBest.textContent = String(best);
+  };
+  const reset = (nextMode) => {
+    mode = nextMode; py = GY - R; vy = 0; jumps = 0; speed = 132; score = 0;
+    obsTimer = 0.75; sparkTimer = 0.45; blocks = []; sparks = []; pops = [];
+    syncHud();
+  };
+  const jump = () => {
+    if (!active) return;
+    if (mode === 'over' && performance.now() - overAt < 180) return;
+    if (mode !== 'play') reset('play');
+    if (jumps < 2) { vy = jumps === 0 ? -325 : -275; jumps += 1; }
+  };
+  const onPointer = (e) => { e.preventDefault(); e.stopPropagation(); jump(); };
+  const onKey = (e) => {
+    if (!active || e.repeat || dom.progressOverlay.classList.contains('hidden')) return;
+    if ((e.code === 'Space' || e.key === ' ') && document.activeElement !== dom.cancelProcessBtn) {
+      e.preventDefault(); jump();
+    }
+  };
+  if (canvas) {
+    canvas.addEventListener('pointerdown', onPointer);
+    canvas.addEventListener('dblclick', (e) => e.stopPropagation());
+  }
+
+  const drawStar = (x, y, r) => {
+    ctx.beginPath();
+    for (let i = 0; i < 8; i++) {
+      const a = (i * Math.PI) / 4, rad = i % 2 === 0 ? r : r * 0.36;
+      ctx[i ? 'lineTo' : 'moveTo'](x + Math.cos(a) * rad, y + Math.sin(a) * rad);
+    }
+    ctx.closePath(); ctx.fill();
+  };
+
+  const frame = (ts) => {
+    if (!active || !ctx) return;
+    const dt = Math.min(0.05, Math.max(0, (ts - lastTs) / 1000));
+    lastTs = ts;
+    gridOff = (gridOff + (mode === 'play' ? speed : 32) * dt) % 24;
+
+    if (mode === 'play') {
+      score += dt * 12;
+      speed = Math.min(235, speed + dt * 4.2);
+      vy += 1160 * dt; py += vy * dt;
+      if (py < R + 4) { py = R + 4; vy = Math.max(0, vy); }
+      if (py >= GY - R) { py = GY - R; vy = 0; jumps = 0; }
+
+      if ((obsTimer -= dt) <= 0) {
+        const w = 15 + Math.random() * 11, h = 16 + Math.random() * 16;
+        blocks.push({ x: W + 16, y: GY - h, w, h });
+        obsTimer = Math.max(0.68, 1.35 - (speed - 132) * 0.004) + Math.random() * 0.45;
+      }
+      if ((sparkTimer -= dt) <= 0) {
+        sparks.push({ x: W + 14, y: 34 + Math.random() * 52 });
+        sparkTimer = 0.75 + Math.random() * 0.75;
+      }
+
+      for (let i = blocks.length - 1; i >= 0; i--) {
+        const b = blocks[i]; b.x -= speed * dt;
+        if (b.x + b.w < -12) { blocks.splice(i, 1); continue; }
+        if (PX + R - 3 > b.x && PX - R + 3 < b.x + b.w && py + R - 3 > b.y && py - R + 3 < b.y + b.h) {
+          mode = 'over'; overAt = performance.now();
+        }
+      }
+      for (let i = sparks.length - 1; i >= 0; i--) {
+        const s = sparks[i]; s.x -= speed * 0.94 * dt;
+        if (s.x < -12) { sparks.splice(i, 1); continue; }
+        if (Math.hypot(PX - s.x, py - s.y) < R + 9) {
+          score += 10; pops.push({ x: s.x, y: s.y, t: 0 }); sparks.splice(i, 1);
+        }
+      }
+      syncHud();
+    } else if (mode === 'idle') {
+      py = GY - R - Math.abs(Math.sin(ts * 0.004)) * 5;
+    }
+
+    ctx.clearRect(0, 0, W, H);
+    ctx.strokeStyle = 'rgba(129, 140, 248, 0.14)'; ctx.lineWidth = 1;
+    for (let x = -gridOff; x < W; x += 24) { ctx.beginPath(); ctx.moveTo(x, GY); ctx.lineTo(x - 10, H); ctx.stroke(); }
+    const gLine = ctx.createLinearGradient(0, 0, W, 0);
+    gLine.addColorStop(0, 'rgba(99, 102, 241, 0.25)'); gLine.addColorStop(0.5, 'rgba(34, 211, 238, 0.75)'); gLine.addColorStop(1, 'rgba(168, 85, 247, 0.25)');
+    ctx.strokeStyle = gLine; ctx.lineWidth = 1.5; ctx.beginPath(); ctx.moveTo(0, GY); ctx.lineTo(W, GY); ctx.stroke();
+
+    // Blurry obstacle blocks (layered soft purple/magenta glow)
+    for (const b of blocks) {
+      ctx.fillStyle = 'rgba(168, 85, 247, 0.18)'; ctx.fillRect(b.x - 3, b.y - 3, b.w + 6, b.h + 6);
+      ctx.fillStyle = 'rgba(192, 132, 252, 0.34)'; ctx.fillRect(b.x - 1, b.y - 1, b.w + 2, b.h + 2);
+      ctx.fillStyle = 'rgba(139, 92, 246, 0.75)'; ctx.fillRect(b.x + 1, b.y + 1, b.w - 2, b.h - 2);
+    }
+
+    // Sharp star sparks & collect pop rings
+    ctx.fillStyle = '#E0F2FE'; ctx.shadowColor = '#22D3EE'; ctx.shadowBlur = 10;
+    for (const s of sparks) drawStar(s.x, s.y, 7);
+    ctx.shadowBlur = 0;
+    for (let i = pops.length - 1; i >= 0; i--) {
+      const p = pops[i]; p.t += dt * 3.2;
+      if (p.t >= 1) { pops.splice(i, 1); continue; }
+      ctx.strokeStyle = `rgba(34, 211, 238, ${1 - p.t})`; ctx.lineWidth = 1.5;
+      ctx.beginPath(); ctx.arc(p.x, p.y, 5 + p.t * 14, 0, Math.PI * 2); ctx.stroke();
+    }
+
+    // Glowing cyan Clarix lens
+    ctx.save(); ctx.shadowColor = '#22D3EE'; ctx.shadowBlur = 14;
+    ctx.fillStyle = 'rgba(34, 211, 238, 0.24)'; ctx.beginPath(); ctx.arc(PX, py, R + 2, 0, Math.PI * 2); ctx.fill();
+    ctx.strokeStyle = '#22D3EE'; ctx.lineWidth = 2.2; ctx.beginPath(); ctx.arc(PX, py, R - 1, 0, Math.PI * 2); ctx.stroke();
+    ctx.fillStyle = '#E0F2FE'; ctx.beginPath(); ctx.arc(PX - 2.2, py - 2.2, 2.2, 0, Math.PI * 2); ctx.fill();
+    ctx.restore();
+
+    if (mode !== 'play') {
+      ctx.fillStyle = 'rgba(7, 10, 18, 0.48)'; ctx.fillRect(0, 0, W, H);
+      ctx.textAlign = 'center'; ctx.fillStyle = mode === 'over' ? '#FDA4AF' : '#E0F2FE';
+      ctx.font = '600 11px Inter, system-ui, sans-serif';
+      ctx.fillText(mode === 'over' ? 'Out of Focus! Tap or Space to Retry' : 'Focus Dash — Tap or Space to Jump', W / 2, 54);
+    }
+    rafId = requestAnimationFrame(frame);
+  };
+
+  return {
+    start() {
+      if (!canvas || !ctx || active) return;
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      canvas.width = W * dpr; canvas.height = H * dpr; ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      active = true; reset('idle'); lastTs = performance.now();
+      window.addEventListener('keydown', onKey);
+      rafId = requestAnimationFrame(frame);
+    },
+    stop() {
+      if (!active && !rafId) return;
+      active = false;
+      if (rafId) { cancelAnimationFrame(rafId); rafId = 0; }
+      window.removeEventListener('keydown', onKey);
+    }
+  };
+})();
 
 async function runEnhancement() {
   if (!state.originalCanvas || state.isProcessing) return;
@@ -401,6 +557,7 @@ async function runEnhancement() {
   dom.enhanceBtn.disabled = true;
   dom.changePhotoBtn.disabled = true;
   dom.progressOverlay.classList.remove('hidden');
+  focusDash.start();
   dom.safetyNotice.classList.add('hidden');
 
   updateProgressUI({
@@ -566,6 +723,7 @@ async function runEnhancement() {
       showToast(err?.message || 'Unable to enhance this photo right now. Try Color & Light Fix or another image.', 'error', 5000);
     }
   } finally {
+    focusDash.stop();
     state.isProcessing = false;
     state.abortController = null;
     dom.enhanceBtn.disabled = false;
@@ -793,7 +951,7 @@ function setupComparisonInteractions() {
   }, { passive: false });
 
   dom.compareViewport.addEventListener('dblclick', (e) => {
-    if (e.target === dom.sliderDivider) return;
+    if (e.target === dom.sliderDivider || dom.progressOverlay.contains(e.target)) return;
     setZoom(state.zoom > 1.2 ? 1 : 2.5);
   });
 

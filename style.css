@@ -935,7 +935,8 @@ button:disabled {
   -webkit-backdrop-filter: blur(8px);
   display: grid;
   place-items: center;
-  padding: 20px;
+  padding: 14px;
+  overflow-y: auto;
 }
 
 .scan-beam {
@@ -960,15 +961,15 @@ button:disabled {
   background: rgba(17, 24, 39, 0.94);
   border: 1px solid rgba(129, 140, 248, 0.32);
   border-radius: var(--radius-lg);
-  padding: 24px 22px;
+  padding: 18px 20px;
   text-align: center;
   box-shadow: 0 24px 54px rgba(0, 0, 0, 0.7);
 }
 
 .progress-spinner {
-  width: 48px;
-  height: 48px;
-  margin: 0 auto 12px;
+  width: 38px;
+  height: 38px;
+  margin: 0 auto 8px;
 }
 
 .progress-spinner svg {
@@ -989,15 +990,15 @@ button:disabled {
 
 .progress-card h3 {
   font-family: var(--font-display);
-  font-size: 1.05rem;
+  font-size: 1.02rem;
   font-weight: 700;
-  margin-bottom: 4px;
+  margin-bottom: 3px;
 }
 
 .progress-sub {
-  font-size: 0.8rem;
+  font-size: 0.78rem;
   color: var(--text-secondary);
-  margin-bottom: 14px;
+  margin-bottom: 10px;
 }
 
 .progress-bar-track {
@@ -1006,7 +1007,7 @@ button:disabled {
   border-radius: 999px;
   background: rgba(30, 41, 59, 0.95);
   overflow: hidden;
-  margin-bottom: 8px;
+  margin-bottom: 6px;
 }
 
 .progress-bar-fill {
@@ -1022,7 +1023,63 @@ button:disabled {
   font-size: 0.74rem;
   color: var(--text-secondary);
   font-variant-numeric: tabular-nums;
-  margin-bottom: 14px;
+  margin-bottom: 10px;
+}
+
+/* Focus Dash Loading Mini-Game */
+.focus-dash {
+  width: 100%;
+  max-width: 280px;
+  margin: 0 auto 12px;
+}
+
+.focus-dash-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 5px;
+  font-size: 0.68rem;
+  line-height: 1.2;
+}
+
+.focus-dash-hint {
+  color: #67E8F9;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+}
+
+.focus-dash-scores {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+.focus-dash-scores strong {
+  color: #F8FAFC;
+  font-weight: 700;
+}
+
+.focus-dash-sep {
+  opacity: 0.5;
+}
+
+.focus-dash-canvas {
+  display: block;
+  width: 100%;
+  max-width: 280px;
+  height: 120px;
+  border-radius: 12px;
+  background: linear-gradient(180deg, rgba(10, 15, 30, 0.96) 0%, rgba(15, 23, 42, 0.94) 100%);
+  border: 1px solid rgba(34, 211, 238, 0.28);
+  box-shadow: inset 0 0 18px rgba(99, 102, 241, 0.14), 0 6px 18px rgba(2, 6, 23, 0.55);
+  cursor: pointer;
+  touch-action: manipulation;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-tap-highlight-color: transparent;
 }
 
 .btn-cancel {
