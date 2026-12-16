@@ -957,13 +957,13 @@ button:disabled {
 
 .progress-card {
   width: 100%;
-  max-width: 340px;
-  background: rgba(17, 24, 39, 0.94);
-  border: 1px solid rgba(129, 140, 248, 0.32);
+  max-width: 400px;
+  background: rgba(17, 24, 39, 0.95);
+  border: 1px solid rgba(129, 140, 248, 0.36);
   border-radius: var(--radius-lg);
   padding: 18px 20px;
   text-align: center;
-  box-shadow: 0 24px 54px rgba(0, 0, 0, 0.7);
+  box-shadow: 0 24px 54px rgba(0, 0, 0, 0.72);
 }
 
 .progress-spinner {
@@ -1029,8 +1029,8 @@ button:disabled {
 /* Focus Dash Loading Mini-Game */
 .focus-dash {
   width: 100%;
-  max-width: 280px;
-  margin: 0 auto 12px;
+  max-width: 360px;
+  margin: 0 auto 14px;
 }
 
 .focus-dash-header {
@@ -1038,48 +1038,128 @@ button:disabled {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  margin-bottom: 5px;
-  font-size: 0.68rem;
-  line-height: 1.2;
+  margin-bottom: 7px;
 }
 
-.focus-dash-hint {
-  color: #67E8F9;
-  font-weight: 600;
+.focus-dash-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  background: linear-gradient(90deg, rgba(34, 211, 238, 0.16), rgba(139, 92, 246, 0.2));
+  border: 1px solid rgba(34, 211, 238, 0.38);
+  color: #A5F3FC;
+  font-size: 0.68rem;
+  font-weight: 700;
   letter-spacing: 0.01em;
+  white-space: nowrap;
+  animation: focusBadgeGlow 2.4s ease-in-out infinite;
+}
+
+@keyframes focusBadgeGlow {
+  0%, 100% { box-shadow: 0 0 8px rgba(34, 211, 238, 0.18); border-color: rgba(34, 211, 238, 0.38); }
+  50% { box-shadow: 0 0 14px rgba(34, 211, 238, 0.42); border-color: rgba(103, 232, 249, 0.72); }
 }
 
 .focus-dash-scores {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  color: var(--text-secondary);
   font-variant-numeric: tabular-nums;
 }
 
-.focus-dash-scores strong {
-  color: #F8FAFC;
-  font-weight: 700;
+.focus-dash-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: rgba(15, 23, 42, 0.85);
+  border: 1px solid rgba(148, 163, 184, 0.26);
+  color: var(--text-secondary);
+  font-size: 0.68rem;
+  font-weight: 600;
 }
 
-.focus-dash-sep {
-  opacity: 0.5;
+.focus-dash-pill strong {
+  color: #F8FAFC;
+  font-weight: 800;
+}
+
+.focus-dash-pill-best {
+  border-color: rgba(168, 85, 247, 0.42);
+  background: rgba(88, 28, 135, 0.24);
+}
+
+.focus-dash-pill-best strong {
+  color: #67E8F9;
+}
+
+.focus-dash-stage {
+  position: relative;
+  width: 100%;
+  max-width: 360px;
+  height: 150px;
+  border-radius: 14px;
+  overflow: hidden;
+  border: 1.5px solid rgba(34, 211, 238, 0.55);
+  box-shadow:
+    0 0 0 1px rgba(139, 92, 246, 0.32),
+    0 0 22px rgba(34, 211, 238, 0.22),
+    inset 0 0 24px rgba(99, 102, 241, 0.2);
 }
 
 .focus-dash-canvas {
   display: block;
   width: 100%;
-  max-width: 280px;
-  height: 120px;
-  border-radius: 12px;
-  background: linear-gradient(180deg, rgba(10, 15, 30, 0.96) 0%, rgba(15, 23, 42, 0.94) 100%);
-  border: 1px solid rgba(34, 211, 238, 0.28);
-  box-shadow: inset 0 0 18px rgba(99, 102, 241, 0.14), 0 6px 18px rgba(2, 6, 23, 0.55);
+  height: 100%;
+  background: radial-gradient(circle at 50% 20%, rgba(30, 41, 74, 0.94), rgba(7, 11, 24, 0.98) 78%);
   cursor: pointer;
   touch-action: manipulation;
   user-select: none;
   -webkit-user-select: none;
   -webkit-tap-highlight-color: transparent;
+}
+
+.focus-dash-callout {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  padding: 10px;
+  background: radial-gradient(circle, rgba(7, 10, 22, 0.46) 0%, rgba(7, 10, 22, 0.16) 100%);
+  pointer-events: none;
+  transition: opacity 0.16s ease;
+}
+
+.focus-dash-cta {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 7px 14px;
+  border-radius: 999px;
+  background: linear-gradient(135deg, rgba(6, 182, 212, 0.92), rgba(99, 102, 241, 0.94));
+  border: 1px solid rgba(224, 242, 254, 0.65);
+  color: #FFFFFF;
+  font-family: var(--font-display);
+  font-size: 0.72rem;
+  font-weight: 800;
+  letter-spacing: 0.04em;
+  text-shadow: 0 1px 4px rgba(2, 6, 23, 0.55);
+  box-shadow: 0 0 18px rgba(34, 211, 238, 0.52), 0 6px 16px rgba(2, 6, 23, 0.55);
+  animation: focusCtaPulse 1.6s ease-in-out infinite;
+}
+
+.focus-dash-callout.is-over .focus-dash-cta {
+  background: linear-gradient(135deg, rgba(244, 63, 94, 0.92), rgba(139, 92, 246, 0.94));
+  border-color: rgba(254, 205, 211, 0.7);
+  box-shadow: 0 0 18px rgba(244, 63, 94, 0.45), 0 6px 16px rgba(2, 6, 23, 0.55);
+}
+
+@keyframes focusCtaPulse {
+  0%, 100% { transform: scale(1); box-shadow: 0 0 14px rgba(34, 211, 238, 0.46), 0 6px 16px rgba(2, 6, 23, 0.55); }
+  50% { transform: scale(1.045); box-shadow: 0 0 24px rgba(34, 211, 238, 0.78), 0 8px 20px rgba(2, 6, 23, 0.65); }
 }
 
 .btn-cancel {

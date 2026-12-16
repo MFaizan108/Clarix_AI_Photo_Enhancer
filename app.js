@@ -60,6 +60,8 @@ const dom = {
   focusDashCanvas: document.getElementById('focusDashCanvas'),
   focusDashScore: document.getElementById('focusDashScore'),
   focusDashBest: document.getElementById('focusDashBest'),
+  focusDashCallout: document.getElementById('focusDashCallout'),
+  focusDashCalloutText: document.getElementById('focusDashCalloutText'),
   cancelProcessBtn: document.getElementById('cancelProcessBtn'),
 
   holdOriginalBtn: document.getElementById('holdOriginalBtn'),
@@ -396,34 +398,67 @@ function cancelEnhancement() {
 }
 
 // ============================================================================
-// Focus Dash — Zero-Dependency Loading Modal Mini-Game
+// Focus Dash — Zero-Dependency Loading Modal Mini-Game (with Demo Attract Mode)
 // ============================================================================
 const focusDash = (() => {
-  const W = 280, H = 120, GY = 98, PX = 44, R = 9, BEST_KEY = 'clarix_focus_dash_best';
+  const W = 360, H = 150, GY = 122, PX = 56, R = 11, BEST_KEY = 'clarix_focus_dash_best';
   const canvas = dom.focusDashCanvas;
   const ctx = canvas ? canvas.getContext('2d') : null;
-  let active = false, rafId = 0, lastTs = 0, mode = 'idle'; // 'idle' | 'play' | 'over'
-  let py = GY - R, vy = 0, jumps = 0, speed = 132, score = 0, best = 0;
-  let obsTimer = 0.7, sparkTimer = 0.4, gridOff = 0, overAt = 0;
-  let blocks = [], sparks = [], pops = [];
+  let active = false, rafId = 0, lastTs = 0, mode = 'demo'; // 'demo' | 'play' | 'over'
+  let py = GY - R, vy = 0, jumps = 0, speed = 155, score = 0, best = 0;
+  let obsTimer = 0.75, sparkTimer = 0.45, gridOff = 0, overAt = 0;
+  let blocks = [], sparks = [], pops = [], particles = [];
 
   try { best = Math.max(0, parseInt(localStorage.getItem(BEST_KEY) || '0', 10) || 0); } catch {}
   const syncHud = () => {
     const s = Math.floor(score);
-    if (s > best) { best = s; try { localStorage.setItem(BEST_KEY, String(best)); } catch {} }
+    if (mode === 'play' && s > best) { best = s; try { localStorage.setItem(BEST_KEY, String(best)); } catch {} }
     if (dom.focusDashScore) dom.focusDashScore.textContent = String(s);
     if (dom.focusDashBest) dom.focusDashBest.textContent = String(best);
   };
+  const syncCallout = () => {
+    if (!dom.focusDashCallout || !dom.focusDashCalloutText) return;
+    if (mode === 'play') {
+      dom.focusDashCallout.classList.add('hidden');
+      dom.focusDashCallout.classList.remove('is-over');
+    } else if (mode === 'over') {
+      dom.focusDashCalloutText.textContent = 'Game Over • Tap to Retry';
+      dom.focusDashCallout.classList.remove('hidden');
+      dom.focusDashCallout.classList.add('is-over');
+    } else {
+      dom.focusDashCalloutText.textContent = '▶ TAP OR PRESS SPACE TO PLAY';
+      dom.focusDashCallout.classList.remove('hidden', 'is-over');
+    }
+  };
+  const emitSparks = (x, y, color, count = 6, spread = 120) => {
+    for (let i = 0; i < count; i++) {
+      const a = Math.random() * Math.PI * 2, spd = 35 + Math.random() * spread;
+      particles.push({ x, y, vx: Math.cos(a) * spd - 24, vy: Math.sin(a) * spd - 20, t: 0, color });
+    }
+  };
   const reset = (nextMode) => {
-    mode = nextMode; py = GY - R; vy = 0; jumps = 0; speed = 132; score = 0;
-    obsTimer = 0.75; sparkTimer = 0.45; blocks = []; sparks = []; pops = [];
-    syncHud();
+    mode = nextMode; py = GY - R; vy = 0; jumps = 0; speed = 155; score = 0;
+    obsTimer = 0.72; sparkTimer = 0.42; pops = []; particles = [];
+    if (nextMode === 'demo') {
+      blocks = [{ x: 245, y: GY - 24, w: 20, h: 24 }];
+      sparks = [{ x: 180, y: 78 }, { x: 325, y: 58 }];
+    } else {
+      blocks = []; sparks = [];
+    }
+    syncHud(); syncCallout();
+  };
+  const doJump = (boost = false) => {
+    if (jumps < 2) {
+      vy = jumps === 0 ? (boost ? -375 : -365) : -315;
+      jumps += 1;
+      emitSparks(PX - 2, py + R, jumps === 1 ? '#22D3EE' : '#A78BFA', 6, 85);
+    }
   };
   const jump = () => {
     if (!active) return;
     if (mode === 'over' && performance.now() - overAt < 180) return;
     if (mode !== 'play') reset('play');
-    if (jumps < 2) { vy = jumps === 0 ? -325 : -275; jumps += 1; }
+    doJump();
   };
   const onPointer = (e) => { e.preventDefault(); e.stopPropagation(); jump(); };
   const onKey = (e) => {
@@ -450,82 +485,97 @@ const focusDash = (() => {
     if (!active || !ctx) return;
     const dt = Math.min(0.05, Math.max(0, (ts - lastTs) / 1000));
     lastTs = ts;
-    gridOff = (gridOff + (mode === 'play' ? speed : 32) * dt) % 24;
+    const runningWorld = mode === 'play' || mode === 'demo';
+    gridOff = (gridOff + (runningWorld ? speed : 28) * dt) % 28;
 
-    if (mode === 'play') {
-      score += dt * 12;
-      speed = Math.min(235, speed + dt * 4.2);
-      vy += 1160 * dt; py += vy * dt;
+    if (runningWorld) {
+      if (mode === 'play') {
+        score += dt * 12;
+        speed = Math.min(270, speed + dt * 4.5);
+      } else {
+        speed = 152;
+        const incoming = blocks.find((b) => b.x > PX + 4 && b.x < PX + 76);
+        const hiSpark = sparks.find((s) => s.x > PX - 8 && s.x < PX + 36 && s.y < py - 18);
+        if (jumps === 0 && (incoming || hiSpark)) doJump(Boolean(incoming));
+      }
+
+      vy += 1260 * dt; py += vy * dt;
       if (py < R + 4) { py = R + 4; vy = Math.max(0, vy); }
       if (py >= GY - R) { py = GY - R; vy = 0; jumps = 0; }
 
       if ((obsTimer -= dt) <= 0) {
-        const w = 15 + Math.random() * 11, h = 16 + Math.random() * 16;
-        blocks.push({ x: W + 16, y: GY - h, w, h });
-        obsTimer = Math.max(0.68, 1.35 - (speed - 132) * 0.004) + Math.random() * 0.45;
+        const w = 17 + Math.random() * 13, h = 19 + Math.random() * 20;
+        blocks.push({ x: W + 18, y: GY - h, w, h });
+        obsTimer = Math.max(0.7, 1.38 - (speed - 155) * 0.004) + Math.random() * 0.45;
       }
       if ((sparkTimer -= dt) <= 0) {
-        sparks.push({ x: W + 14, y: 34 + Math.random() * 52 });
-        sparkTimer = 0.75 + Math.random() * 0.75;
+        sparks.push({ x: W + 14, y: 38 + Math.random() * 64 });
+        sparkTimer = 0.72 + Math.random() * 0.72;
       }
 
       for (let i = blocks.length - 1; i >= 0; i--) {
         const b = blocks[i]; b.x -= speed * dt;
-        if (b.x + b.w < -12) { blocks.splice(i, 1); continue; }
-        if (PX + R - 3 > b.x && PX - R + 3 < b.x + b.w && py + R - 3 > b.y && py - R + 3 < b.y + b.h) {
+        if (b.x + b.w < -14) { blocks.splice(i, 1); continue; }
+        if (mode === 'play' && PX + R - 3 > b.x && PX - R + 3 < b.x + b.w && py + R - 3 > b.y && py - R + 3 < b.y + b.h) {
           mode = 'over'; overAt = performance.now();
+          emitSparks(PX, py, '#FB7185', 12, 150);
+          syncCallout();
         }
       }
       for (let i = sparks.length - 1; i >= 0; i--) {
         const s = sparks[i]; s.x -= speed * 0.94 * dt;
-        if (s.x < -12) { sparks.splice(i, 1); continue; }
-        if (Math.hypot(PX - s.x, py - s.y) < R + 9) {
-          score += 10; pops.push({ x: s.x, y: s.y, t: 0 }); sparks.splice(i, 1);
+        if (s.x < -14) { sparks.splice(i, 1); continue; }
+        if (Math.hypot(PX - s.x, py - s.y) < R + 10) {
+          if (mode === 'play') score += 10;
+          pops.push({ x: s.x, y: s.y, t: 0 });
+          emitSparks(s.x, s.y, '#67E8F9', 8, 115);
+          sparks.splice(i, 1);
         }
       }
-      syncHud();
-    } else if (mode === 'idle') {
-      py = GY - R - Math.abs(Math.sin(ts * 0.004)) * 5;
+      if (mode === 'play') syncHud();
     }
 
     ctx.clearRect(0, 0, W, H);
-    ctx.strokeStyle = 'rgba(129, 140, 248, 0.14)'; ctx.lineWidth = 1;
-    for (let x = -gridOff; x < W; x += 24) { ctx.beginPath(); ctx.moveTo(x, GY); ctx.lineTo(x - 10, H); ctx.stroke(); }
+    ctx.strokeStyle = 'rgba(129, 140, 248, 0.16)'; ctx.lineWidth = 1;
+    for (let x = -gridOff; x < W; x += 28) { ctx.beginPath(); ctx.moveTo(x, GY); ctx.lineTo(x - 14, H); ctx.stroke(); }
     const gLine = ctx.createLinearGradient(0, 0, W, 0);
-    gLine.addColorStop(0, 'rgba(99, 102, 241, 0.25)'); gLine.addColorStop(0.5, 'rgba(34, 211, 238, 0.75)'); gLine.addColorStop(1, 'rgba(168, 85, 247, 0.25)');
-    ctx.strokeStyle = gLine; ctx.lineWidth = 1.5; ctx.beginPath(); ctx.moveTo(0, GY); ctx.lineTo(W, GY); ctx.stroke();
+    gLine.addColorStop(0, 'rgba(99, 102, 241, 0.32)'); gLine.addColorStop(0.5, 'rgba(34, 211, 238, 0.9)'); gLine.addColorStop(1, 'rgba(168, 85, 247, 0.35)');
+    ctx.strokeStyle = gLine; ctx.lineWidth = 2; ctx.beginPath(); ctx.moveTo(0, GY); ctx.lineTo(W, GY); ctx.stroke();
 
-    // Blurry obstacle blocks (layered soft purple/magenta glow)
+    // Blurry obstacle blocks (layered out-of-focus purple/magenta glow)
     for (const b of blocks) {
-      ctx.fillStyle = 'rgba(168, 85, 247, 0.18)'; ctx.fillRect(b.x - 3, b.y - 3, b.w + 6, b.h + 6);
-      ctx.fillStyle = 'rgba(192, 132, 252, 0.34)'; ctx.fillRect(b.x - 1, b.y - 1, b.w + 2, b.h + 2);
-      ctx.fillStyle = 'rgba(139, 92, 246, 0.75)'; ctx.fillRect(b.x + 1, b.y + 1, b.w - 2, b.h - 2);
+      ctx.fillStyle = 'rgba(168, 85, 247, 0.2)'; ctx.fillRect(b.x - 4, b.y - 4, b.w + 8, b.h + 8);
+      ctx.fillStyle = 'rgba(192, 132, 252, 0.36)'; ctx.fillRect(b.x - 1.5, b.y - 1.5, b.w + 3, b.h + 3);
+      ctx.fillStyle = 'rgba(139, 92, 246, 0.82)'; ctx.fillRect(b.x + 1, b.y + 1, b.w - 2, b.h - 2);
     }
 
     // Sharp star sparks & collect pop rings
-    ctx.fillStyle = '#E0F2FE'; ctx.shadowColor = '#22D3EE'; ctx.shadowBlur = 10;
-    for (const s of sparks) drawStar(s.x, s.y, 7);
+    ctx.fillStyle = '#E0F2FE'; ctx.shadowColor = '#22D3EE'; ctx.shadowBlur = 12;
+    for (const s of sparks) drawStar(s.x, s.y, 8);
     ctx.shadowBlur = 0;
     for (let i = pops.length - 1; i >= 0; i--) {
       const p = pops[i]; p.t += dt * 3.2;
       if (p.t >= 1) { pops.splice(i, 1); continue; }
-      ctx.strokeStyle = `rgba(34, 211, 238, ${1 - p.t})`; ctx.lineWidth = 1.5;
-      ctx.beginPath(); ctx.arc(p.x, p.y, 5 + p.t * 14, 0, Math.PI * 2); ctx.stroke();
+      ctx.strokeStyle = `rgba(34, 211, 238, ${1 - p.t})`; ctx.lineWidth = 1.8;
+      ctx.beginPath(); ctx.arc(p.x, p.y, 6 + p.t * 16, 0, Math.PI * 2); ctx.stroke();
     }
+
+    // Crisp particle sparks
+    for (let i = particles.length - 1; i >= 0; i--) {
+      const p = particles[i]; p.t += dt * 2.6; p.x += p.vx * dt; p.y += p.vy * dt; p.vy += 320 * dt;
+      if (p.t >= 1) { particles.splice(i, 1); continue; }
+      ctx.globalAlpha = 1 - p.t; ctx.fillStyle = p.color;
+      ctx.fillRect(p.x - 1.5, p.y - 1.5, 3, 3);
+    }
+    ctx.globalAlpha = 1;
 
     // Glowing cyan Clarix lens
-    ctx.save(); ctx.shadowColor = '#22D3EE'; ctx.shadowBlur = 14;
-    ctx.fillStyle = 'rgba(34, 211, 238, 0.24)'; ctx.beginPath(); ctx.arc(PX, py, R + 2, 0, Math.PI * 2); ctx.fill();
-    ctx.strokeStyle = '#22D3EE'; ctx.lineWidth = 2.2; ctx.beginPath(); ctx.arc(PX, py, R - 1, 0, Math.PI * 2); ctx.stroke();
-    ctx.fillStyle = '#E0F2FE'; ctx.beginPath(); ctx.arc(PX - 2.2, py - 2.2, 2.2, 0, Math.PI * 2); ctx.fill();
+    ctx.save(); ctx.shadowColor = '#22D3EE'; ctx.shadowBlur = 16;
+    ctx.fillStyle = 'rgba(34, 211, 238, 0.28)'; ctx.beginPath(); ctx.arc(PX, py, R + 2.5, 0, Math.PI * 2); ctx.fill();
+    ctx.strokeStyle = '#22D3EE'; ctx.lineWidth = 2.4; ctx.beginPath(); ctx.arc(PX, py, R - 1, 0, Math.PI * 2); ctx.stroke();
+    ctx.fillStyle = '#E0F2FE'; ctx.beginPath(); ctx.arc(PX - 2.6, py - 2.6, 2.5, 0, Math.PI * 2); ctx.fill();
     ctx.restore();
 
-    if (mode !== 'play') {
-      ctx.fillStyle = 'rgba(7, 10, 18, 0.48)'; ctx.fillRect(0, 0, W, H);
-      ctx.textAlign = 'center'; ctx.fillStyle = mode === 'over' ? '#FDA4AF' : '#E0F2FE';
-      ctx.font = '600 11px Inter, system-ui, sans-serif';
-      ctx.fillText(mode === 'over' ? 'Out of Focus! Tap or Space to Retry' : 'Focus Dash — Tap or Space to Jump', W / 2, 54);
-    }
     rafId = requestAnimationFrame(frame);
   };
 
@@ -534,7 +584,7 @@ const focusDash = (() => {
       if (!canvas || !ctx || active) return;
       const dpr = Math.min(window.devicePixelRatio || 1, 2);
       canvas.width = W * dpr; canvas.height = H * dpr; ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-      active = true; reset('idle'); lastTs = performance.now();
+      active = true; reset('demo'); lastTs = performance.now();
       window.addEventListener('keydown', onKey);
       rafId = requestAnimationFrame(frame);
     },
